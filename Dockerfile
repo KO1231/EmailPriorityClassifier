@@ -9,7 +9,7 @@
 
 # Pinned by digest: a tag is mutable, and a base image that changes under a
 # build is a supply-chain hole of exactly the kind the lockfile closes.
-ARG PYTHON_IMAGE=python:3.14-slim@sha256:cad9a2c871761c413caa6fdd6441c783451e740a48aaeba60ae62a8b53525ef6
+ARG PYTHON_IMAGE=python:3.14.11-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 # uv is installed from PyPI rather than copied from its own image. That keeps
 # the build to one registry and one credential path — and uv is a build-time
 # tool that never reaches the runtime layer, while the supply chain that

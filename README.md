@@ -175,7 +175,7 @@ OpenAI・Bedrock・ローカルサーバの切り替えは設定1行で、他の
 1. （pyenv を使っていて Python 3.14 が未導入なら）
 
    ```bash
-   pyenv install 3.14.5
+   pyenv install 3.14.11
    ```
 
 2. クローン

@@ -71,7 +71,7 @@ packages = ["src/epc"]
 # one-week quarantine blocks the class. Bump this date deliberately (and only
 # with a lockfile diff you have read) when pulling in updates.
 # The timezone is set to +09:00 to match JST.
-exclude-newer = "2026-10-26T23:59:59+09:00"
+exclude-newer = "2026-12-20T23:59:59+09:00"
 default-groups = ["dev"]
 # `uv add` writes a bare `>=X` by default, so every dependency added after this
 # file was tidied would quietly admit the next major. "major" is semver-aware:

@@ -2,12 +2,10 @@
 # Read by pip-audit (ci.yml, `make audit`). The image scan that gave this file
 # its name is gone; the name stays because both of those callers use it.
 
-# pyasn1 0.6.4: quadratic CPU on crafted BER/DER. Fixed in 0.6.5, published
-# 2026-10-27, still inside the 7-day supply-chain cooldown. Unreachable here: its
-# only importer is google-auth's pure-Python RSA fallback, which needs `rsa`,
-# and `rsa` is not installed — keys go through `cryptography` instead.
-# Remove once pyasn1 0.6.5 is locked (2026-11-03 or later).
-CVE-2026-119194
-CVE-2026-119195
-CVE-2026-119196
-CVE-2026-119197
+# soupsieve 3.0.4: polynomial-time matching of descendant combinators in CSS
+# selectors (`select()`, `select_one()`) on deeply nested markup. Fixed only in
+# 4.0, a major release, and majors are crossed deliberately, not by an update.
+# Unreachable here: beautifulsoup4 imports soupsieve, but nothing in src/ calls
+# a selector — `gmail/mime.py` walks the tree itself. A test holds that.
+# Remove once soupsieve 4 is locked.
+CVE-2026-126190

@@ -406,7 +406,7 @@ since a checkout holds none of the files it is there to keep out. The image has 
 from outside with `docker export`. Those checks pass when a pattern is absent, so a file
 known to be there is looked for first: an empty listing would pass them all, which is
 what running `sh` in an image without one amounted to. It is a composite action, so
-`ci.yml` runs it on every pull request, as the `container` job, and the release runs
+`ci.yml` runs it on every pull request into `develop` or `main`, as the `container` job, and the release runs
 the same steps on the tree it publishes. The rulesets on `develop` and `main` name the
 required checks, so a job renamed here has to be renamed there in the same breath, or
 no pull request can be merged.

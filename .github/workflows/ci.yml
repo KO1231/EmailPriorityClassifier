@@ -1,9 +1,11 @@
 name: CI
 
+# Only what is about to enter develop or main. Neither changes any other way: a
+# ruleset on each requires a pull request with these jobs passed, so a push to
+# them holds nothing that was not checked here.
 on:
   pull_request:
-  push:
-    branches: [develop]
+    branches: [develop, main]
   workflow_dispatch:
 
 permissions:

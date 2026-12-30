@@ -46,6 +46,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      # What was checked, for `publish` to hold its own checkout against.
+      commit: ${{ steps.checkout.outputs.commit }}
     steps:
       - name: The version is a version
         run: |
@@ -56,7 +59,8 @@ jobs:
 
       # Actions pinned by commit SHA; a mutable tag is itself a supply-chain hole.
       # All of history, for the question of whether the tag is on main.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/v${{ inputs.version }}
           fetch-depth: 0
@@ -116,10 +120,25 @@ jobs:
       contents: write # to create the release
       packages: write # to push the image
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/v${{ inputs.version }}
           fetch-depth: 0
+
+      # The tag is looked up a second time here, and names whatever it names
+      # now. A ruleset on v* forbids moving it, but that is a setting of the
+      # repository, which this file cannot see. An empty value is refused too:
+      # two of them would be equal.
+      - name: It is the commit that was checked
+        env:
+          CHECKED: ${{ needs.check.outputs.commit }}
+          COMMIT: ${{ steps.checkout.outputs.commit }}
+        run: |
+          if [[ -z "$CHECKED" || "$COMMIT" != "$CHECKED" ]]; then
+            echo "::error::v$VERSION is at '$COMMIT', but '$CHECKED' is what was checked. Nothing was published."
+            exit 1
+          fi
 
       # Asked again, with a token that can see drafts. A draft is what a run
       # that failed while publishing leaves behind; it locks nothing, and

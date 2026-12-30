@@ -434,7 +434,8 @@ something a workflow can do). Publishing a release then locks its tag: it cannot
 moved or deleted, and its name cannot be used again even after the release is deleted.
 So the first workflow refuses a version that is not three plain numbers, one that
 `pyproject.toml` on `main` does not declare, and a tag that already exists. The second
-refuses a tag that is not on `main` and one already released. It publishes the release
+refuses a tag that is not on `main` and one already released, and its publishing job
+refuses a tag that no longer names the commit the checks ran on. It publishes the release
 last, after the image is pushed, so a run that fails before that can be started again
 with the same version; a draft left by one that failed while publishing is deleted and
 remade. Two things cannot be retried. A tag, once pushed, stays: a ruleset on `v*`

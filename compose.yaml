@@ -17,8 +17,8 @@
 # build — which, without a checkout, fails on a missing Dockerfile.
 #
 # The container runs as UID 10001. On Linux that user has to be able to read
-# secrets/ and write log/ and .state/, and config.yml and policy.yml have to
-# exist as files first: a missing bind-mount source is created as a directory.
+# secrets/ and write log/ and .state/. config.yml, policy.yml and secrets/ have
+# to exist first: a missing one is an error.
 
 services:
   epc:
@@ -79,13 +79,28 @@ services:
       # itself is mounted by inode, and an editor that writes a new file and
       # renames it over the old one (vim, `sed -i`) leaves the container with
       # the old contents: after those, `docker compose restart epc`.
-      - ./config.yml:/app/config.yml:ro
-      - ./policy.yml:/app/policy.yml:ro
+      - type: bind
+        source: ./config.yml
+        target: /app/config.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./policy.yml
+        target: /app/policy.yml
+        read_only: true
+        bind:
+          create_host_path: false
       # Read-only because a run never writes credentials: only the durable
       # fields are stored, so a token refresh needs no write. Storing the access
       # token would change that. `epc login` is the one thing that writes here.
       # It runs on the host, or in a one-off `docker run` with this directory
       # mounted writable.
-      - ./secrets:/app/secrets:ro
+      - type: bind
+        source: ./secrets
+        target: /app/secrets
+        read_only: true
+        bind:
+          create_host_path: false
       - ./log:/app/log
       - ./.state:/app/.state

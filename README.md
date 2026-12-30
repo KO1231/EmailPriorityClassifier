@@ -373,13 +373,13 @@ nor a clone of this repository is needed.
    ```
    The container runs as UID 10001, which must be able to read all of these except `.env`, and to
    write to `log/` and `.state/`. `config.yml` and `policy.yml` must exist as files before the
-   first start; otherwise Docker creates directories in their place.
+   first start; otherwise the container does not start.
 
 2. Create OAuth2 tokens, with `secrets/` mounted writable for this command only
    ```bash
    docker run --rm -it \
-     -v "$PWD/config.yml:/app/config.yml:ro" \
-     -v "$PWD/secrets:/app/secrets" \
+     --mount type=bind,src="$PWD/config.yml",dst=/app/config.yml,readonly \
+     --mount type=bind,src="$PWD/secrets",dst=/app/secrets \
      ghcr.io/ko1231/emailpriorityclassifier:latest login --no-browser
    ```
 

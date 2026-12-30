@@ -406,10 +406,19 @@ since a checkout holds none of the files it is there to keep out. The image has 
 from outside with `docker export`. Those checks pass when a pattern is absent, so a file
 known to be there is looked for first: an empty listing would pass them all, which is
 what running `sh` in an image without one amounted to. It is a composite action, so
-`ci.yml` runs it on every pull request, as the `container` job, and the release runs
+`ci.yml` runs it on every pull request into `develop` or `main`, as the `container` job, and the release runs
 the same steps on the tree it publishes. The rulesets on `develop` and `main` name the
 required checks, so a job renamed here has to be renamed there in the same breath, or
 no pull request can be merged.
+
+**A push to `develop` publishes an image, and nothing else.** `release_develop.yml`
+builds it, checks it, and pushes it to GHCR as `develop`, for amd64 and arm64. It makes no
+Git tag and no GitHub release, and leaves the tags a release moves alone. Lint, types and
+tests are not repeated there: `develop` only changes through a pull request, and the
+ruleset has them pass on that first. `develop` is one moving tag. Which commit an image is
+from is in its `revision` label, not in `epc --version`, which repeats the last release
+until `pyproject.toml` is bumped; the digest of each build is in the run's summary.
+Earlier builds stay in GHCR untagged; nothing deletes them.
 
 **A release is two workflows, each started by hand, and only the second publishes.**
 The shape is Gitea's. `release_create_tag.yml` puts `v2.1.0` on the head of `main`.
@@ -425,7 +434,8 @@ something a workflow can do). Publishing a release then locks its tag: it cannot
 moved or deleted, and its name cannot be used again even after the release is deleted.
 So the first workflow refuses a version that is not three plain numbers, one that
 `pyproject.toml` on `main` does not declare, and a tag that already exists. The second
-refuses a tag that is not on `main` and one already released. It publishes the release
+refuses a tag that is not on `main` and one already released, and its publishing job
+refuses a tag that no longer names the commit the checks ran on. It publishes the release
 last, after the image is pushed, so a run that fails before that can be started again
 with the same version; a draft left by one that failed while publishing is deleted and
 remade. Two things cannot be retried. A tag, once pushed, stays: a ruleset on `v*`
@@ -457,7 +467,8 @@ built again for amd64 and arm64, and the arm64 image is never run. No layer cach
 what the image is made of is pinned, the base images by digest and the packages by
 `uv.lock`, so there is nothing for one to keep fresh. What builds it is not all pinned:
 BuildKit, the Dockerfile frontend (`# syntax=`) and the build backend come as they are.
-`packages: write` and `contents: write` are granted to the publishing job alone. The one
+`packages: write` and `contents: write` are granted to the publishing job alone
+(the one in `release_develop.yml` gets the first and not the second). The one
 long-lived credential is the Docker token that pulls the base images (`DHI_USERNAME`,
 `DHI_TOKEN`): read-only, public repositories. A pull request from a fork is not given
 it, and its `container` job fails. `compose.yaml` takes the image from `EPC_IMAGE` and falls back
@@ -466,8 +477,11 @@ image from ECR, so that path still pushes its own.
 
 ## Conventions
 
-**Language.** `README.md` is Japanese — it is the public face of a personal tool, and its
-audience reads Japanese. This file stays English, as do log messages, exception messages,
+**Language.** `README.md` is English, and its text is reviewed: the wording comes from
+`26fd51e`. Leave a sentence as it is while it is still true, and when behaviour changes,
+change only what became wrong, in the same style and with the same terms. It describes the
+app to the people who use it; release procedure and the reasons behind the implementation
+belong in this file. This file is English too, as are log messages, exception messages,
 prompts, and the comments and docstrings that sit next to code an English-speaking model
 or contributor will read. Code comments are Japanese where the surrounding code is.
 

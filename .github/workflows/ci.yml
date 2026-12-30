@@ -46,7 +46,8 @@ jobs:
         run: uv run pytest -m "not eval" --cov --cov-report=term-missing
 
   # The image, built and checked. Nothing is published from here: that is
-  # release_tag_version.yml, which runs the same checks on the tag it releases.
+  # release_develop.yml for the head of develop and release_tag_version.yml for
+  # a release, and both run the same checks on what they publish.
   container:
     runs-on: ubuntu-latest
     steps:

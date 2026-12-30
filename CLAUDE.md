@@ -411,6 +411,15 @@ the same steps on the tree it publishes. The rulesets on `develop` and `main` na
 required checks, so a job renamed here has to be renamed there in the same breath, or
 no pull request can be merged.
 
+**A push to `develop` publishes an image, and nothing else.** `release_develop.yml`
+builds it, checks it, and pushes it to GHCR as `develop`, for amd64 and arm64. It makes no
+Git tag and no GitHub release, and leaves the tags a release moves alone. Lint, types and
+tests are not repeated there: `develop` only changes through a pull request, and the
+ruleset has them pass on that first. `develop` is one moving tag. Which commit an image is
+from is in its `revision` label, not in `epc --version`, which repeats the last release
+until `pyproject.toml` is bumped; the digest of each build is in the run's summary.
+Earlier builds stay in GHCR untagged; nothing deletes them.
+
 **A release is two workflows, each started by hand, and only the second publishes.**
 The shape is Gitea's. `release_create_tag.yml` puts `v2.1.0` on the head of `main`.
 `release_tag_version.yml` checks that tag out, builds, checks, pushes the image to GHCR
@@ -457,7 +466,8 @@ built again for amd64 and arm64, and the arm64 image is never run. No layer cach
 what the image is made of is pinned, the base images by digest and the packages by
 `uv.lock`, so there is nothing for one to keep fresh. What builds it is not all pinned:
 BuildKit, the Dockerfile frontend (`# syntax=`) and the build backend come as they are.
-`packages: write` and `contents: write` are granted to the publishing job alone. The one
+`packages: write` and `contents: write` are granted to the publishing job alone
+(the one in `release_develop.yml` gets the first and not the second). The one
 long-lived credential is the Docker token that pulls the base images (`DHI_USERNAME`,
 `DHI_TOKEN`): read-only, public repositories. A pull request from a fork is not given
 it, and its `container` job fails. `compose.yaml` takes the image from `EPC_IMAGE` and falls back

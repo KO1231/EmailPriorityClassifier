@@ -1,7 +1,7 @@
 name: Check the image
 description: >-
-  What the runtime image has to be, checked rather than assumed. Run on every
-  pull request, and again on the exact tree a release is built from.
+  What the runtime image has to be, checked rather than assumed. Run on
+  pull requests, and again on the exact tree an image is published from.
 
 inputs:
   image:

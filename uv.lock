@@ -559,7 +559,7 @@ wheels = [
 
 [[package]]
 name = "email-priority-classifier"
-version = "2.1.0"
+version = "2.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "google-api-python-client" },

@@ -1,228 +1,381 @@
 # EmailPriorityClassifier
 
-受信トレイのメールを LLM で読み、**どれくらい急いで対応すべきか**を判定して Gmail のラベル（P1〜P3）を付けるツールです。
+EmailPriorityClassifier intelligently evaluates incoming emails and threads to determine how urgently they require user attention.
 
-件名・本文・送信者・Gmail のカテゴリ・自分で付けたラベルを見て判断します。判断の基準はプロンプトに書いてあり、自由に書き換えられます（「大学からのメールは常に P1」など）。
+By analyzing subjects, senders, message bodies, Gmail's native classifications, and user-assigned labels, it assigns each thread a clear Priority label (P1–P3) directly in Gmail.
+The ability to freely configure system prompts allows for flexible labeling and priority logic (e.g., always assigning emails from specific topics or senders to P1).
 
-OpenAI・Claude API（Anthropic）・Amazon Bedrock・ローカルの OpenAI 互換サーバ（LM Studio 等）を切り替えられます。クラウドの高性能モデルを使うことも、**メールを一切外に出さずに**手元のモデルだけで完結させることもできます。
+This application supports OpenAI models, the Claude API (Anthropic), Amazon Bedrock, and OpenAI-compatible local LLMs such as those running through LM Studio, allowing users to choose between high-efficiency cloud models and fully private, on-device inference.
+This flexibility enables streamlined inbox triage while meeting diverse performance and privacy requirements.
 
 <img width="756" height="411" alt="email_priority_classifier" src="https://github.com/user-attachments/assets/ed5db17a-f8bb-45d2-94da-9ceae2ae6298" />
 
 ---
 
-## 目次
+## Table of Contents
 
-- [考え方](#考え方)
-- [動作の流れ](#動作の流れ)
-- [設計方針](#設計方針)
-- [優先度の定義](#優先度の定義)
-- [必要なもの](#必要なもの)
-- [セットアップ](#セットアップ)
-- [設定](#設定)
-- [使い方](#使い方)
-- [ディレクトリ構成](#ディレクトリ構成)
-- [プライバシーとデータの扱い](#プライバシーとデータの扱い)
-- [運用上の注意](#運用上の注意)
-- [現状](#現状)
-- [開発](#開発)
+- [Concept](#concept)
+- [How It Works](#how-it-works)
+- [Design Principles](#design-principles)
+- [Priority Levels](#priority-levels)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Usage](#usage)
+- [Privacy and Data Handling](#privacy-and-data-handling)
+- [Operational Notes](#operational-notes)
+- [Contributing](#contributing)
 
 ---
 
-## 考え方
+## Concept
 
-受信トレイの整理は**絞り込みではなく順位付けの問題**です。
+Inbox triage is a ranking problem, not a filtering problem. Traditional Gmail filters answer
+"does this match a rule?", which forces you to enumerate every sender and keyword you care
+about in advance. This tool instead answers a different question: **"if I only had time for
+a few emails today, which ones would they be?"**
 
-Gmail のフィルタが答えるのは「この条件に一致するか？」で、気にしたい送信者やキーワードを**あらかじめ全部列挙しておく**必要があります。このツールが答えるのは別の質問です。
+The answer is expressed as a single Gmail label per thread. Unless you configure it to do more,
+nothing is hidden, archived, or deleted — the mailbox stays exactly as it was, with one extra
+dimension of information that you can sort, search, and build filters on top of.
 
-> **「今日メールを数通しか読む時間がないとしたら、どれを読むべきか？」**
-
-答えはスレッドごとに1つのラベルとして表現されます。何も隠さず、アーカイブせず、削除しません。**受信トレイはそのままで、並べ替えや検索やフィルタの材料になる情報が1次元増える**だけです。
-
-判断そのものは LLM に任せますが、**判断の基準はあなたが所有するプロンプトの中**にあります。請求書をどれだけ強く扱うか、特定の顧客をどう扱うかを変えるのは、コードの変更ではなくプロンプトの変更です。
+The judgment itself is delegated to an LLM, and the judgment *policy* lives in a prompt that
+you own and edit. Adjusting how aggressively academic mail, invoices, or a specific customer
+gets escalated is a prompt change, not a code change.
 
 ---
 
-## 動作の流れ
+## How It Works
 
-1回の起動が1バッチです。起動して、見つけたものを仕分けて、ラベルを付けて、終了します。`--every` を付けると、終了せずに一定の間隔でこれを繰り返します。
+One invocation is one batch. The process starts, triages what it finds, applies labels, and exits.
+With `--every`, it stays running and starts a new batch at a fixed interval.
 
 ```
   config.yml + .env
          │
          ▼
-  ┌──────────────────┐
-  │ 設定の読み込み    │  どのラベルが P1/P2/P3 か、何件まで、どの速さで、
-  │ バックエンド選択  │  どの LLM を使うか
-  └────────┬─────────┘
+  ┌─────────────────┐
+  │ Load config     │  Which labels mean P1/P2/P3, how many threads,
+  │ Pick classifier │  how fast, and which LLM backend to use
+  └────────┬────────┘
            ▼
-  ┌──────────────────┐
-  │ ラベルIDの解決    │  設定の「名前」からメールボックスの ID を引く。
-  │                  │  存在しない名前なら、ここで候補付きで落ちる
-  └────────┬─────────┘
+  ┌─────────────────┐
+  │ Resolve labels  │  Label names → Gmail's internal label IDs;
+  │                 │  a name that does not exist stops the run here
+  └────────┬────────┘
            ▼
-  ┌──────────────────┐
-  │ スレッド一覧      │  in:inbox から、既に P1/P2/P3 や失敗ラベルが付いた
-  │                  │  ものを除外。毎回この検索をやり直す
-  └────────┬─────────┘
+  ┌─────────────────┐
+  │ List threads    │  in:inbox, excluding anything already labeled P1/P2/P3
+  └────────┬────────┘
            ▼
-  ┌──────────────────┐
-  │ 取得とパース      │  MIME を再帰的に辿り、charset を見て復号し、
-  │                  │  HTML からテキストを取り出し、ヘッダを抽出
-  └────────┬─────────┘
+  ┌─────────────────┐
+  │ Fetch + parse   │  Full thread payload → subject, sender, body text,
+  │ each thread     │  label IDs
+  └────────┬────────┘
            ▼
-  ┌──────────────────┐
-  │ 無害化と予算配分  │  隠し文字・制御文字を除去し、スレッド内に既にある引用だけを落とし、
-  │                  │  新しいメッセージ優先でトークン予算に収める
-  └────────┬─────────┘
+  ┌─────────────────┐
+  │ Sanitize + trim │  Strip hidden characters, drop quotes the thread
+  │                 │  already contains, fit the rest to a token budget
+  └────────┬────────┘
            ▼
-  ┌──────────────────┐
-  │ 分類（並行）      │  → LLM → {"priority": "P1", "reason": "..."}
-  │                  │  レート制限を守りながら並行実行
-  └────────┬─────────┘
+  ┌─────────────────┐
+  │ Classify        │  Thread JSON → LLM → {"priority": "P1", "reason": "..."}
+  │ (concurrent)    │  Run in parallel, throttled to your rate limit
+  └────────┬────────┘
            ▼
-  ┌──────────────────┐
-  │ アクション計画    │  優先度と設定から「何を変えるか」を決める
-  └────────┬─────────┘
-           ▼
-  ┌──────────────────┐
-  │ 適用              │  ラベルを書き込む。あるいはファイルに出す（dry-run）。
-  │                  │  あるいはキューに入れて別プロセスに任せる
-  └──────────────────┘
+  ┌─────────────────┐
+  │ Apply labels    │  Add the matching priority label to each thread,
+  │                 │  plus any actions configured for that priority
+  └─────────────────┘
 ```
 
-分類の単位は個々のメッセージではなく**スレッド**です。返信が来れば会話全体の緊急度が変わるので、会話をまとめて評価してスレッドにラベルを付けます。
+The unit of classification is the **thread**, not the individual message. A reply changes the
+urgency of the whole conversation, so the whole conversation is scored together and the label
+is applied to the thread.
 
 ---
 
-## 設計方針
+## Design Principles
 
-### Gmail がデータベース
+**Gmail is the database.**
+There is no local store of classification state. The presence of a priority label on a thread
+*is* the record that it has been handled. This keeps the tool stateless, makes it safe to
+interrupt at any point, and means results are visible everywhere Gmail is — phone, web, and
+desktop clients alike.
 
-分類状態をローカルに持ちません。**スレッドに優先度ラベルが付いていること自体が「処理済み」の記録**です。
+**Re-running is always safe.**
+Already-labeled threads are excluded by the Gmail search query itself, and re-checked again
+after fetching in case a label was added mid-run. A crashed or killed run costs at most the
+work in flight; the next run picks up where it left off without duplicating LLM calls.
 
-おかげでツールはステートレスで、いつ中断しても安全で、結果はスマホでも Web でもデスクトップでも Gmail が見える場所ならどこでも見えます。
+**Additive changes by default.**
+Out of the box, the tool only ever *adds* a priority label. Rules in `config.yml` can also star
+a thread, mark it as important, or move it to the Primary tab. Archiving additionally requires
+`allow_destructive`, and the tool never deletes. If you disagree with a classification, changing
+the label by hand is permanent — the tool will not overwrite your decision on a later run.
 
-### 何度実行しても安全
+**Policy lives in the prompt, not the code.**
+Priority rules — which domains are always urgent, how to treat newsletters, what to do when
+the content is ambiguous — are expressed in natural language in a prompt you control. The
+Python code decides *what to send* and *what to do with the answer*, never *what counts as
+urgent*.
 
-既にラベルが付いたスレッドは Gmail の検索クエリ自体で除外し、取得後にもう一度確認します（実行中にラベルが付く場合があるため）。
+**The LLM backend is swappable.**
+Classifiers sit behind one small interface: thread messages in, priority out. Switching
+between a hosted OpenAI model and a locally hosted open-weight model is a one-line config
+change, with no other part of the system aware of the difference.
 
-**落ちても失うのは処理中の分だけ**で、次の実行は続きから始まります。同じスレッドに2回課金することはありません。
-
-### 手で直した判定は上書きしない
-
-既にラベルが付いたスレッドは、数えるだけで**再判定も再計画もしません**。
-
-あなたが手でラベルを直したかもしれないからです。ラベルを外す操作ができるようになった以上、既存ラベル付きスレッドを再計画すると、**実行のたびにあなたの修正を黙って戻す**ことになります。
-
-### 破壊的な操作は明示的に有効にしたときだけ
-
-既定では、ラベルを追加するだけです。
-
-設定を書けばスターを付けたりメインタブへ移したりもできますが、**受信トレイから出す操作（アーカイブ）は `allow_destructive` を有効にしない限り実行されません**。
-
-### 判断基準はプロンプトに、実行内容は設定に
-
-「どのドメインを常に急ぎとするか」「ニュースレターをどう扱うか」「判断がつかないときどうするか」は、自然言語でプロンプトに書きます。
-
-一方で**その結果として何をするか**（スターを付ける、タブを移す）は設定が決めます。プロンプトではありません。
-
-この分離が効くのは、メール本文が世界中の誰でも書ける入力だからです。**P1 だと言いくるめることができたとしても、設定がそう言っていなければスターは付きません。**
-
-### LLM バックエンドは差し替え可能
-
-分類器のインターフェースは1つだけです。スレッドが入って、優先度が出る。
-
-OpenAI・Claude API・Bedrock・ローカルサーバの切り替えは設定1行で、他のどこもその違いを知りません。
-
-### コストは一級の制約
-
-受信トレイは大きく、LLM 呼び出しは無料ではありません。
-
-スレッドは送る前にトークン予算に収め、スレッド内の前のメッセージと重複する引用は落とし、並行数と毎分リクエスト数を設定でき、1回の実行で処理する件数に上限があります。毎回の検索は**優先度ラベルの付いたスレッドを除外する**ので、返ってくるのはまだラベルのないスレッドだけです。新着のない定期実行は、一覧を1回取得するだけで終わります。
-
-`backend: anthropic` は、モデルと `reasoning_effort` を書かなければ `claude-haiku-5-5` を `medium` で使います。上位のモデルはトークン単価が20〜40倍なので、変えるときは `--limit` を付けた実行で費用を確かめてからにしてください。
-
-このバックエンドでは、どのスレッドでも同じ内容になるシステムプロンプトをプロンプトキャッシュに載せます。実行の最初の応答が始まったあとは、その部分が入力単価の数分の一で済みます。キャッシュから読んだ量は、実行結果の `tokens` 行に出ます。現行のモデルでは効きますが、古いモデルにはプロンプトが最低の長さに届かず、キャッシュされないものがあります。
+**Cost is a first-class constraint.**
+Inboxes are large and LLM calls are not free. Thread payloads are trimmed to a fixed
+token budget before being sent, concurrency and requests-per-minute are configurable, and
+a hard cap on threads per run bounds the worst-case spend of any single invocation.
 
 ---
 
-## 優先度の定義
+## Priority Levels
 
-| 優先度 | 意味 | 典型例 |
+| Priority | Meaning | Typical content |
 |---|---|---|
-| **P1** | 今すぐ対応が要る | 48時間以内の締切、障害、セキュリティや支払いの問題、重要な相手からの緊急の依頼 |
-| **P2** | 返信は要るが今日でなくていい | 通常の業務連絡、日程調整、質問、急ぎでない私信 |
-| **P3** | 後回しでよい | プロモーション、ニュースレター、SNS通知、返信不要の自動通知 |
+| **P1** | Needs attention now | Deadlines within ~48 hours, incidents, security and payment issues, urgent requests from people who matter |
+| **P2** | Needs a reply, but not today | Ordinary work correspondence, scheduling, questions, non-urgent personal mail |
+| **P3** | Can be deferred or ignored | Promotions, newsletters, social notifications, routine automated updates |
 
-同梱のプロンプトは**迷ったら P2 に倒します**。重要なメールを P3 にしてしまう損失は、ニュースレターを P2 にしてしまう損失よりはるかに大きいためです。
+The shipped prompt biases toward **P2 when uncertain** — under-triaging an important mail to
+P3 is far more costly than over-triaging a newsletter to P2. It also enforces a floor: mail
+that appears to be individually written by a human is never P3.
 
-また下限を1つ設けています。**人が個別に書いたと見えるメールは P3 になりません。**
-
-これらはプロンプトの取り決めであって、コードの制約ではありません。コードが要求するのは「3つのうちどれかを返すこと」だけです。
-
----
-
-## 必要なもの
-
-- Python 3.14（pyenv 推奨）
-- [uv](https://docs.astral.sh/uv/)
-- Gmail API を有効にした Google Cloud プロジェクトと、**デスクトップアプリ**種別の OAuth クライアント
-- 以下のいずれか
-  - OpenAI の API キー
-  - Anthropic（Claude API）の API キー
-  - Bedrock にアクセスできる AWS 認証情報
-  - ローカルの OpenAI 互換サーバ（LM Studio 等）
+These definitions are conventions of the prompt, not of the code. The code only requires that
+the model return one of the three names.
 
 ---
 
-## セットアップ
+## Requirements
 
-1. （pyenv を使っていて Python 3.14 が未導入なら）
+- Python 3.14
+    - pyenv (recommended)
+    - [uv](https://docs.astral.sh/uv/)
+- A Google Cloud project with the Gmail API enabled and an OAuth client of type **Desktop app**
+- One of:
+    - An OpenAI API key, or
+    - An Anthropic (Claude API) API key, or
+    - AWS credentials with access to Amazon Bedrock, or
+    - A local OpenAI-compatible server (e.g. LM Studio) serving an open-weight model
 
+To use the published container image, you need Docker instead of Python and uv. See
+[Running in a container](#running-in-a-container).
+
+---
+
+## Installation
+
+1. (If you use pyenv, and did not install Python 3.14 yet)
    ```bash
    pyenv install 3.14.11
    ```
 
-2. クローン
-
+2. Clone this repository
    ```bash
    git clone https://github.com/KO1231/EmailPriorityClassifier.git
    cd EmailPriorityClassifier
    ```
 
-3. インストール
-
+3. Install dependencies using uv
    ```bash
    make install
    ```
 
-4. 設定ファイルを用意する
+4. Prepare secrets and configuration
+    - Create a `.env` file in the project root, based on `.env.example`.
+    - Create a `config.yml` file in the project root, based on `config.yml.example`.
+    - (If you have rules of your own) Create a `policy.yml` file in the project root, based on
+      `policy.yml.example`.
+    - Place your Gmail API OAuth client credentials (Desktop application) at
+      **`secrets/client_secrets.json`**.
 
-   - `config.yml.example` を `config.yml` にコピーして埋める
-   - 自分だけのルールがあれば `policy.yml.example` を `policy.yml` にコピーする。このファイルは git 管理外で、**それによって `prompts/` の中身を公開できる状態に保っています**
-   - Gmail の OAuth クライアント認証情報（デスクトップアプリ）を **`secrets/client_secrets.json`** に置く
-   - モデルの認証情報を `.env` に置く（`.env.example` 参照）
+5. Create the three priority labels in Gmail (for example `#/P1`, `#/P2`, `#/P3`), then put
+   their display names into `config.yml`. See [Configuration](#configuration).
 
-5. Gmail に3つのラベルを作る（例: `#/P1` `#/P2` `#/P3`）。`config.yml` には**名前だけ**書きます。内部 ID は起動時にメールボックスから解決するので、手で管理するものはありません。
-
-6. 認証
-
+6. Create OAuth2 tokens
    ```bash
    uv run epc login
-   uv run epc labels            # 設定した名前が正しく解決できるか確認
-   uv run epc labels --create   # まだないラベルを作る場合
    ```
+   A browser window opens for consent. The resulting token is cached at `secrets/token.json`
+   and refreshed automatically on later runs.
 
-   **ブラウザのないマシン（VPS など）では `--no-browser` を付けます。** 手元でログインして `token.json` を転送する必要はありません。
-
+   On a machine without a browser (e.g. a VPS), add `--no-browser`:
    ```bash
    uv run epc login --no-browser
    ```
+   Open the printed URL in a browser on your own computer and give consent. The browser is then
+   sent to `http://localhost:8914/?...` and shows a connection error, which is expected. Copy the
+   whole URL from the address bar and paste it into the terminal.
 
-   表示された URL を**手元のブラウザ**で開いて許可すると、ブラウザは `http://localhost:8914/?...` に飛ばされて接続エラーになります。これは想定どおりです（その場所では何も待ち受けていません）。アドレスバーの URL を丸ごとコピーして、VPS の端末に貼り付ければ完了です。認証情報は使うマシンの上で発行され、`secrets/token.json` に直接保存されます。
+7. Check that the label names resolve
+   ```bash
+   uv run epc labels            # add --create to create the ones that do not exist yet
+   ```
 
-   コンテナだけで運用している場合は、このときだけ `secrets/` を書き込み可能にして同じコマンドを実行します。`secrets/` はコンテナのユーザー（UID 10001）が書き込める必要があります。用意のしかたは「ビルドせずにコンテナで使う」にあります。
+---
 
+## Configuration
+
+### `config.yml`
+
+```yaml
+labels:                       # Display names of the three labels
+  p1: "#/P1"
+  p2: "#/P2"
+  p3: "#/P3"
+  # failed: "#/Failed"        # Optional: marks threads that could not be classified
+
+gmail:
+  query: "in:inbox"
+  max_threads: 1500           # Hard cap on threads classified per run
+
+llm:
+  backend: openai             # openai | anthropic | bedrock | local
+  model: gpt-5.4-mini
+  reasoning_effort: low
+  concurrency: 15             # Parallel LLM requests
+  requests_per_min: 120       # LLM request rate limit
+
+actions:                      # What to do once the priority is known
+  rules:
+    - when:   { priority: P1 }
+      unless: { any_label: [SPAM, TRASH] }
+      do:     [add_star, move_to_primary, mark_important]
+
+dry_run: false                # true: classify but never write to Gmail
+```
+
+| Key | Purpose |
+|---|---|
+| `labels` | The labels written to Gmail, also used to exclude already-classified threads from the search query. Display names only; the internal `Label_...` IDs are looked up at startup. |
+| `gmail.max_threads` | Upper bound on threads processed in one invocation. Also bounds the cost of a run. |
+| `llm.backend` | Which classifier backend to load. |
+| `llm.model` | Which model that backend uses. |
+| `llm.concurrency` | Number of classification requests in flight at once. Set to `1` to disable parallelism. |
+| `llm.requests_per_min` | Throttle applied to classification requests, to stay inside your provider's rate limit. |
+| `actions.rules` | What else to do to a thread of a given priority. The first matching rule wins. |
+
+These are the main keys. `config.yml.example` lists and explains all of them.
+
+Any value can be overridden by an environment variable: prefix it with `EPC__` and put `__`
+between levels (e.g. `EPC__GMAIL__MAX_THREADS=50`). The order of precedence is command line,
+environment, `config.yml`, defaults.
+
+### `.env`
+
+```bash
+# Required when backend: openai
+OPENAI_API_KEY=sk-????              # Needs only api.responses.write and api.responses.read
+
+# Required when backend: anthropic
+ANTHROPIC_API_KEY=sk-ant-????
+
+# Optional
+EPC__DRY_RUN=true                   # Dry run: classify but never write labels to Gmail
+EPC__OBSERVABILITY__LOG_FILE=...    # Also write the log to this file (default: none)
+```
+
+`backend: bedrock` uses your usual AWS credentials. `backend: local` needs no credentials; set
+the address of the server in `llm.base_url`.
+
+`.env` is not loaded automatically. Pass it with `uv run --env-file .env`, or export these
+variables yourself.
+
+### Prompts
+
+The prompt is read from `prompts/system.md` and `prompts/user.md`. Both are generic and
+committed to this repository. Put rules of your own in `policy.yml`, which is git-ignored; they
+are inserted into the system prompt at request time.
+
+```yaml
+guidance:
+  - "Never rate mail from university or government domains P3."
+  - "Newsletters from example-vendor.com are P3 even when the subject says URGENT."
+```
+
+`uv run epc prompt render` shows the exact prompt that will be sent.
+
+---
+
+## Usage
+
+Dry run first — classify everything, write nothing:
+
+```bash
+uv run --env-file .env epc run --dry-run
+```
+
+The planned changes are written to `log/mutations.jsonl`. To apply exactly those, without
+classifying again:
+
+```bash
+uv run epc apply log/mutations.jsonl
+```
+
+Then, once the results look right:
+
+```bash
+uv run --env-file .env epc run
+```
+
+Per-thread failures and the result of the run are printed to the console. The exit code is `0`
+on success, `1` on a fatal error (configuration or credentials), and `2` when some threads failed
+but the run completed.
+
+The tool is a batch job, not a daemon. For continuous triage, schedule it with cron, launchd,
+or a systemd timer, or let it repeat by itself with `--every`:
+
+```bash
+uv run --env-file .env epc run --every 5m      # 45s, 5m, 1h
+```
+
+`config.yml` and `policy.yml` are read again on every run. `--every` cannot be combined with a
+dry run, and a fatal error ends the process.
+
+Other commands:
+
+```bash
+uv run epc config validate    # Check and print the configuration, without network access
+uv run epc run --limit 20     # Lower the cap on threads for a single run
+uv run epc failures list      # Threads skipped because they keep failing
+uv run epc failures clear     # Forget them, so the next run tries them again
+```
+
+### Running in a container
+
+The image is published to the GitHub Container Registry for x86 and ARM, so neither Python, uv,
+nor a clone of this repository is needed.
+
+| Tag | Image |
+|---|---|
+| `latest` | The newest release |
+| `2.1.0` | That release, and no other |
+| `develop` | The head of `develop`, not released yet |
+
+1. Prepare `compose.yaml` and your own files in one directory (on a Linux server)
+   ```bash
+   mkdir epc && cd epc
+   base=https://raw.githubusercontent.com/KO1231/EmailPriorityClassifier/main
+   curl -fsSLO "$base/compose.yaml"
+   curl -fsSL  "$base/config.yml.example" -o config.yml   # Fill in your own settings
+   curl -fsSL  "$base/.env.example"       -o .env         # Fill in your API key
+   touch policy.yml                                       # May stay empty
+   chmod 600 .env
+   chmod 644 config.yml policy.yml
+   mkdir -p secrets log .state
+   cp /path/to/client_secrets.json secrets/
+   sudo chown -R 10001:10001 secrets log .state
+   echo 'EPC_IMAGE=ghcr.io/ko1231/emailpriorityclassifier:latest' >> .env
+   docker compose pull
+   ```
+   The container runs as UID 10001, which must be able to read all of these except `.env`, and to
+   write to `log/` and `.state/`. `config.yml` and `policy.yml` must exist as files before the
+   first start; otherwise Docker creates directories in their place.
+
+2. Create OAuth2 tokens, with `secrets/` mounted writable for this command only
    ```bash
    docker run --rm -it \
      -v "$PWD/config.yml:/app/config.yml:ro" \
@@ -230,284 +383,89 @@ OpenAI・Claude API・Bedrock・ローカルサーバの切り替えは設定1�
      ghcr.io/ko1231/emailpriorityclassifier:latest login --no-browser
    ```
 
-   Google のデバイスフロー（テレビ等で使う、コードを入力する方式）は Gmail のスコープを許可していないため使えません。`credentials.backend: ssm` にしている場合は、どこで `epc login` を実行しても認証情報はパラメータストアに直接書かれるので、やはり転送は不要です。
+3. Create the labels, then dry run
+   ```bash
+   docker compose run --rm epc labels --create
+   docker compose run --rm epc run --dry-run
+   ```
+
+4. Start it, and keep it running
+   ```bash
+   docker compose up -d          # One run a minute; set EPC_INTERVAL in .env to change it
+   docker compose logs -f epc    # See the results
+   docker compose stop           # Stop, after writing the labels already decided
+   ```
+
+- **It restarts by itself**, both after a reboot and after a fatal error. If `docker compose ps`
+  keeps showing `Restarting`, `docker compose logs` has the cause.
+- **`dry_run: true` in `config.yml` stops it from starting.** Use a dry run for single runs only.
+- **Restart it if an edit has no effect.** Editors that replace the file instead of changing it in
+  place (vim, `sed -i`) leave the container with the old `config.yml` or `policy.yml`. Run
+  `docker compose restart epc`.
+- **The log is kept in `log/epc.log`** (rotating, 5 MB × 20 gzipped backups), so it survives the
+  container being recreated.
 
 ---
 
-## 設定
+## Privacy and Data Handling
 
-`config.yml` にはポリシーだけを書き、秘密情報は書きません。そのため読んで diff を取ってレビューできます。注釈付きの全体像は `config.yml.example` にあります。
+**What leaves your machine.** With `backend: openai`, the subject line, sender, and a truncated
+extract of the thread body are sent to the OpenAI API, along with the thread's Gmail label
+IDs and a few details taken from the headers and attachment names. Requests are sent with
+`store: false`, which asks OpenAI not to keep them. With `backend: anthropic` or
+`backend: bedrock`, the same data goes to the Anthropic API or to AWS. Anthropic has no such
+option per request: retention depends on your organization's settings and on the model, and some
+models, such as `claude-opus-5-6`, require 30 days. With `backend: local`, nothing leaves the
+machine as long as the server runs on it.
 
-```yaml
-labels:                     # 表示名だけ。ID は起動時に解決する
-  p1: "#/P1"
-  p2: "#/P2"
-  p3: "#/P3"
-  # failed: "#/Failed"      # 任意。内容が原因で分類できなかったスレッドに付けるラベル
+**What is stored.** Nothing but the OAuth token (`secrets/token.json`), the application
+log, and a record of the threads that keep failing (`.state/run.json`). No message bodies are
+persisted; the log records thread IDs and counts, not content. A dry run also writes its plan, which includes the model's
+one-line reason for each thread. A classification history is kept only if you enable it, with a
+hash of the subject and the domain of the sender.
 
-gmail:
-  query: "in:inbox"
-  extra_query: ""            # 期間制限は付けない（下の「運用上の注意」参照）
-  max_threads: 1500         # 1回に分類する上限。残りは次の実行が続ける
-
-llm:
-  backend: openai           # openai | anthropic | bedrock | local
-  model: gpt-5.4-mini
-  reasoning_effort: low
-  concurrency: 15
-  requests_per_min: 120
-
-actions:                    # 優先度が決まった後に何をするか
-  rules:
-    - when:   { priority: P1 }
-      unless: { any_label: [SPAM, TRASH] }   # 迷惑メール判定なら何もしない
-      do:     [add_star, move_to_primary, mark_important]
-
-dry_run: false              # dispatch より優先される。Gmail に一切書かない
-```
-
-どの値も `EPC__` を前置した環境変数で上書きできます。階層は `__` で区切ります（`EPC__GMAIL__MAX_THREADS=50`）。優先順位は**コマンドライン → 環境変数 → ファイル → 既定値**です。
-
-知らないキーは無視せずエラーにします。**書いたのに何も起きない設定**を作らないためです。
-
-### 秘密情報
-
-`config.yml` には絶対に書きません。`OPENAI_API_KEY` や `ANTHROPIC_API_KEY` などは環境変数から（`.env.example` 参照）、Gmail の認証情報は認証バックエンドが保持します（ローカルでは JSON ファイル、AWS ではパラメータストア）。
-
-OpenAI のキーは **`api.responses.write` と `api.responses.read` があれば足ります**。より広い `model.request` は不要です。
-
-### プロンプトと個人ルール
-
-優先度の判断基準はプロンプトそのものなので、レビューと diff ができるようリポジトリに置いてあります。
-
-一方で**あなた固有のルールは公開リポジトリに置くべきものではありません**。そちらは `policy.yml`（git 管理外）に書き、実行時にシステムプロンプトへ差し込まれます。
-
-```yaml
-guidance:
-  - "大学・官公庁ドメインからのメールは P3 にしない。"
-  - "example-vendor.com のニュースレターは、件名が URGENT でも P3。"
-```
-
-`epc prompt render` で、実際に送られる内容をそのまま確認できます。
+**Gmail permissions requested.** `gmail.modify` only. The `modify` scope is what allows
+labels to be applied. Note that this scope technically permits deleting and archiving mail — this
+tool never deletes, and archives only if you configure it to, but you are granting the capability.
 
 ---
 
-## 使い方
+## Operational Notes
 
-まず、何も触らずに「何をするつもりか」を出します。
-
-```bash
-uv run --env-file .env epc run --dry-run
-```
-
-意図した変更が全部 `log/mutations.jsonl` に書かれ、Gmail には何も適用されません。読んで納得したら、**読んだものをそのまま**適用します。
-
-```bash
-uv run epc apply log/mutations.jsonl
-```
-
-設定を信用できるようになったら、直接実行します。
-
-```bash
-uv run --env-file .env epc run
-```
-
-途中で使うもの:
-
-```bash
-uv run epc config validate    # 設定を検証して表示する。通信なし
-uv run epc prompt render      # 実際に送られるプロンプト（policy 込み）
-uv run epc run --limit 20     # 試しているあいだ件数を絞る
-uv run epc failures list      # 失敗が続いてスキップしているスレッド
-uv run epc failures clear     # その記録を消して、次の実行で再試行させる
-```
-
-終了コードは `0` 正常、`1` 致命的（設定・認証情報）、`2` 部分的（一部のスレッドを落としたが実行は完走）。
-
-定期的に回す方法は2つあります。cron / launchd / systemd timer から `epc run` を起動するか、`--every` で常駐させるかです。
-
-```bash
-uv run epc run --every 5m     # 5分おきに実行し続ける（45s / 5m / 1h、数字だけなら秒）
-```
-
-間隔は開始から開始までです。実行が間隔より長引いたときは、終わりしだい次を始めます。1つのプロセスが順番に実行するので、同時に2つ走ることはありません。`config.yml` と `policy.yml` は毎回読み直すので、書き換えれば次の実行から効きます。止めるときは Ctrl-C か `SIGTERM` で、待機中ならすぐに、実行中なら分類済みの分を書き出してから終わります。
-
-`--every` は dry run とは組み合わせられず、エラーで止まります。dry run はラベルを付けないので、繰り返すと同じメールを毎回分類することになるためです。
-
-設定の誤りや認証の失効などで実行そのものが失敗したときは、繰り返さずに終了コード `1` で終わります。再起動は、起動した側（Docker の再起動設定や systemd）に任せます。
-
-### ビルドせずにコンテナで使う
-
-リリースのたびに、CI がイメージをビルドして GitHub Container Registry に公開します。使う側は pull するだけで、Python も uv もリポジトリのクローンも要りません。x86 と ARM の両方があります。
-
-```bash
-docker pull ghcr.io/ko1231/emailpriorityclassifier:latest
-```
-
-必要なのは `compose.yaml` と、その隣に置く自分のファイルだけです。Linux のサーバでは、次の順で用意します。
-
-```bash
-mkdir epc && cd epc
-base=https://raw.githubusercontent.com/KO1231/EmailPriorityClassifier/main
-curl -fsSLO "$base/compose.yaml"
-curl -fsSL  "$base/config.yml.example" -o config.yml   # 中身を自分用に埋める
-curl -fsSL  "$base/.env.example"       -o .env         # API キーを書く
-touch policy.yml                                       # 個人ルールがなければ空のままでよい
-chmod 600 .env                                         # API キーが入るので本人だけ読めるように
-chmod 644 config.yml policy.yml                        # コンテナのユーザーから読める必要がある
-mkdir -p secrets log .state
-cp /path/to/client_secrets.json secrets/               # Gmail の OAuth クライアント
-sudo chown -R 10001:10001 secrets log .state
-```
-
-最後の `chown` が要るのは、**コンテナが UID 10001 で動く**からです。`log/` と `.state/` に書けないと実行が失敗し、`secrets/` の中身が読めないと認証できません。`config.yml` と `policy.yml` は**ファイルとして先に作っておきます**。無いまま起動すると、Docker が同じ名前のディレクトリを作ってしまい、起動時にエラーになります。`.env` は Docker が読んでコンテナに渡すので、所有者を変える必要はありません。
-
-ログインは、上の「認証」にある `docker run ... login --no-browser` で行います。コンテナの中で実行するので、`secrets/token.json` は最初から UID 10001 の持ち物になります。ホスト側で `epc login` して作った `token.json` は本人しか読めない権限（0600）なので、そのままではコンテナから読めません。
-
-あとは `.env` に公開イメージの名前を書いて実行します。`.env` は Compose も読むので、どのシェルから実行しても同じイメージが使われます。`export` で指定すると、そのシェルでしか効きません。最初に一度、設定したラベルを作ります。
-
-```bash
-echo 'EPC_IMAGE=ghcr.io/ko1231/emailpriorityclassifier:latest' >> .env
-docker compose pull
-docker compose run --rm epc labels --create     # 最初の一度だけ
-docker compose run --rm epc run --dry-run
-```
-
-イメージにはシェルもパッケージマネージャも入っていません（ベースは Docker Hardened Images です）。`docker run --entrypoint sh` で中に入ることはできません。Python は入っているので、中を調べるときは `--entrypoint python` を使ってください。
-
-### コンテナで常駐させる
-
-`compose.yaml` は、`docker compose up -d` で常駐するようになっています。中身は `epc run --every` です。
-
-```bash
-docker compose up -d            # 起動。以後、1分おきに実行する
-docker compose logs -f epc      # 実行結果を見る
-docker compose ps               # 動いているか
-docker compose stop             # 止める（実行中の分類は書き出してから止まる）
-```
-
-間隔は `.env` の `EPC_INTERVAL` で変えます（`45s` / `5m` / `1h`）。書き換えたら、もう一度 `docker compose up -d` を実行してください。
-
-```bash
-EPC_INTERVAL=5m
-```
-
-- **サーバを再起動しても戻ります。** `restart: unless-stopped` を付けてあります。`docker compose stop` で止めたものは、再起動後も止まったままです。
-- **設定の誤りや認証の失効では、直すまで起動し直しを繰り返します。** 間隔は最大で1分ほどです。`docker compose ps` に `Restarting` と出て、`docker compose logs` に原因が出ます。直せば、次の起動から動きます。
-- **`config.yml` と `policy.yml` は毎回読み直します。** ただし、ファイルを作り直して置き換えるエディタ（vim や `sed -i`）で編集した場合は、コンテナからは古い内容が見えたままになります。そのときは `docker compose restart epc` を実行してください。
-- **ログは `log/epc.log` に残ります。** 各実行の結果と、警告・エラーが入ります。ホスト側の `log/` に書くので、コンテナを作り直しても消えません。5 MB ごとに切り替わり、古いものは gzip にして20個まで残します（`epc.log.1.gz` が一番新しいもの）。`zcat log/epc.log.3.gz` や `zgrep` で読めます。
-- **`docker compose logs` で見えるのは、今のコンテナの分だけです。** こちらは Docker が持っていて、`docker compose up -d` でコンテナを作り直すと消えます。10 MB のファイル5つまでです。
-- **1回だけ実行する `docker compose run --rm epc run --dry-run` は、これまでどおり使えます。**
-- **dry run のままでは常駐できません。** `config.yml` が `dry_run: true` だと、起動時にエラーで止まります。dry run はラベルを付けないので、常駐させると同じメールを毎回分類して課金し続けるためです。dry run は1回だけの実行で使ってください。
-
-cron から `docker compose run` を毎分起動していた場合は、その行を消して `docker compose up -d` に替えられます。`flock` による重複防止も、出力のファイルへのリダイレクトも要りません。
-
-イメージには、リリースごとに次のタグが付きます。
-
-| タグ | 指すもの |
-|:---|:---|
-| `2.1.0` | そのリリース。以後動かしません |
-| `2.1` | 2.1 系の最新 |
-| `2` | 2 系の最新 |
-| `latest` | 全体で一番新しいリリース |
-
-中身を完全に固定したいときは digest（`@sha256:...`）で指定してください。各リリースの digest は、GitHub の Release に添付している `image-digest.txt` に書いてあります。
+- **Cost scales with the number of unlabeled threads.** The first run over a large inbox will
+  classify up to `max_threads` threads, including old ones. Consider lowering `max_threads`
+  for the first few runs to see costs before committing to a full sweep. Later runs take up the
+  rest, and after that only new mail is classified.
+- **A run is interruptible.** Labels are written after classification completes, so killing
+  the process mid-classification loses the work in flight but corrupts nothing. Stopped with
+  Ctrl-C or `SIGTERM`, it writes the labels already decided before it exits.
+- **Failures are per-thread.** A thread that fails to parse or classify is logged and skipped;
+  the rest of the batch continues. The next run tries it again. After three failures caused by the
+  thread itself, such as content the provider refuses, it is left alone until it changes, the
+  model or prompt changes, or 5 days pass.
+- **Threads that cannot be classified can be labeled.** Set `labels.failed`, and a thread gets
+  that label on its third failure. Removing the label in Gmail, or a new reply, makes the next run
+  try it again. Avoid spaces and non-ASCII characters in the name: excluding such labels from the
+  search is unverified.
+- **Manual corrections stick.** Relabeling a thread by hand excludes it from all future runs.
+- **Removing a label re-classifies the thread.** After changing the prompt, remove the priority
+  label in Gmail, and the next run classifies the thread again, however old it is. A time limit in
+  `gmail.extra_query`, such as `newer_than:14d`, prevents this for older mail.
+- **New replies inherit the label.** A reply to a labeled thread gets the label the thread already
+  has. The thread is not classified again.
 
 ---
 
-## ディレクトリ構成
+## Contributing
 
-```
-config.yml            実行時の設定（git 管理外）
-policy.yml            自分の判断ルール（git 管理外）
-prompts/              汎用のプロンプト（コミット対象）
-secrets/              OAuth クライアント認証情報とトークン（git 管理外）
+Branching model:
 
-src/epc/
-├── cli.py            エントリポイント
-├── settings.py       設定スキーマと階層
-├── pipeline.py       実行本体（一覧 → 取得 → 分類 → 計画 → 適用）
-├── ratelimit.py      リクエストの整流
-├── state.py          失敗が続くスレッドの記録
-├── report.py         分類履歴
-├── gmail/            auth · client · query · mime · labels · models
-├── classify/         budget · prompt · base · openai/anthropic/bedrock/local
-├── security/         sanitize · detect
-├── actions/          model · rules · planner
-└── dispatch/         sink · applier · sqs
+- `main` — released state. Pull requests targeting `main` are automatically closed unless they
+  originate from `develop`, `hotfix`, or `hotfix/*`.
+- `develop` — integration branch. Feature work branches from here and merges back here.
+- Pull requests *from* `main` are automatically closed.
 
-environments/         Terraform（sample のみコミット）
-modules/              Terraform モジュール（aws_*）
-tests/                unit · integration · injection · fixtures（全て合成データ）
-```
+Both rules are enforced by GitHub Actions workflows in `.github/workflows/`.
 
----
-
-## プライバシーとデータの扱い
-
-**外に出るもの。** `backend: openai` の場合、予算内に収めたスレッドの抜粋（ヘッダと、重複する引用を落とした本文）が OpenAI API に送られます。`store: false` を付けているので、**プロバイダ側に保持を依頼しません**。`backend: anthropic` なら送り先が Anthropic API になります。こちらにはリクエスト単位で保持を断る指定がなく、保持の扱いは Anthropic 側の組織の設定と、使うモデルで決まります。`claude-opus-5-6` など一部のモデルは、30日間の保持が前提です。`backend: bedrock` なら送り先が AWS になります。`backend: local` なら**何も外に出ません**。
-
-**保存されるもの。** OAuth トークン（`secrets/token.json`、本人のみ読み取り可、永続フィールドのみで短命なアクセストークンは含まない）、アプリケーションログ、そして**明示的に有効にした場合のみ**分類履歴。
-
-分類履歴が記録するのは件名の**ハッシュ**と送信者の**ドメイン**で、本文は保存しません。このファイルは実行より長生きし、バックアップに入る種類のものだからです。
-
-**要求する Gmail の権限。** `gmail.modify` のみです。読み取りとラベル管理を包含します。このスコープは技術的にはアーカイブや削除も許可しますが、このツールがそれを行うのは**あなたがそういうルールを書いたときだけ**で、`allow_destructive` は既定で無効です。
-
----
-
-## 運用上の注意
-
-- **初回のコストは、受信トレイにあるラベルなしスレッドの数で決まります。** 大きな受信トレイでの初回は、古いメールも含めて `max_threads` まで分類し、残りは次の実行が続けます。最初の数回は `max_threads` を下げて実際のコストを見てから広げるのが安全です。一巡した後の定期実行は新着の分だけです。
-- **ラベルを外せば分類し直します。** 判断基準やプロンプトを変えた後、Gmail で該当スレッドの優先度ラベルを外すと、何年前のメールでも次の実行で新しい基準で分類されます。`extra_query` に `newer_than:14d` のような期間制限を付けると、それより古いメールではこれが効かなくなります。
-- **中断しても壊れません。** 分類済みの結果は停止要求を受けても書き出され、処理できなかった分はラベルがないままなので次回また来ます。
-- **失敗はスレッド単位です。** 失敗したスレッドは次の実行で再試行され、残りは続行します。プロバイダが内容を拒否したなど**そのスレッド自体が原因の失敗**が2回の実行で続くと、そのスレッドはいったん保留になり、最初の失敗から1時間は試しません（その間の課金もありません）。1時間たったらもう一度だけ試し、それも失敗して、分類そのものは正常に動いていると確かめられたときに、以降スキップします。数分の障害で正常なメールがスキップされないようにするための手順です。スレッドに変化があったとき、モデルやプロンプトを変えたとき、最後の失敗から5日たったときにまた試します。障害や通信エラー、API の利用上限による失敗は、回数に数えません。
-- **本文は削りすぎないことを優先しています。** 引用を落とすのは、同じ文面がスレッド内の前のメッセージに実際にあると確かめられたときだけです。途中から CC に入ったメールや、元のメッセージが削除された返信では、引用もそのまま送ります。署名は落としません（`--` は区切り線にも使われるため）。1通あたりの文字数の上限を超えたときは、引用行から先に削ります。
-- **失敗ラベルを設定すると、分類できなかったスレッドが Gmail 上で分かります。** `labels.failed` にラベル名を書くと、上の3回目の失敗でスキップする代わりにそのラベルを付けます。付いたスレッドは検索対象から外れ、**Gmail でそのラベルを外すと次の実行で再試行します**。スレッドに新しい返信が届いたときも再試行し、分類できたら失敗ラベルは外します。ラベルは `epc labels --create` で作れます。これは「分類できなかった」という結果を表すラベルで、未処理のメールに付くことはありません。ラベル名は `#/Failed` のように、空白や日本語を含まないものにしてください（それらを含む名前を検索から除外できるかは未確認です）。
-- **手で直した判定は残ります。** 手でラベルを変えたスレッドは、以降の実行対象から外れます。
-- **ラベル付きスレッドに後から届いた返信には、そのスレッドのラベルを付けます。** Gmail のラベルはメッセージ単位なので、付けないと返信のたびにそのスレッドが検索に戻ってきてしまうためです。付けるのはすでに付いている優先度ラベルだけで、優先度の判定し直しやアクションは行いません。優先度ラベルが2つ付いているスレッドには何もしません。
-
----
-
-## 現状
-
-ローカルでもコンテナでも動きます。コンテナイメージは GitHub Container Registry に公開しています。AWS 側は Terraform に記述してあります（ECR のイメージ、定期実行される Fargate タスク、FIFO キュー、ラベル変更を適用する Lambda）。
-
-AWS では `config.yml` と `policy.yml` をイメージに入れず、パラメータストアに置きます。ECS が起動時に環境変数 `EPC_CONFIG_YAML` / `EPC_POLICY_YAML` として注入するので、同じイメージをどの環境でも使えます。パラメータの中身は Terraform を通さず、`terraform output next_steps` に出る `aws ssm put-parameter` で入れてください（Terraform を通すと state ファイルに平文で残るため）。Terraform はプレースホルダーを書き込み専用の引数（`value_wo`）で作るので、あとから入れた実値が state に読み戻されることもありません。
-
-**v2.0.x の環境をこの版に上げるときは注意が要ります。** 最初の `terraform apply` で、Gmail の認証情報・API キー・`config`・`policy` の各パラメータが**プレースホルダーで上書きされます**。定期実行を止めてから apply し、`next_steps` のとおりに全部入れ直してから戻してください。`policy` は空でも動いてしまうので、入れ忘れに気づきにくい点に注意してください。それまでの state には実値が残っているので、state の古いバージョンの削除と、キーの再発行も行ってください。Gmail の認証情報はパラメータストアのほか、`credentials.backend: secrets_manager` で Secrets Manager にも置けます。
-
-**未実装**: 評価（eval）の仕組み。プロンプトの変更が良くなったのか悪くなったのかを測れるようにするものです。判断基準をこれから調整していく段階になったら作る価値があります。
-
----
-
-## 開発
-
-ブランチ運用:
-
-- `main` — リリース状態。`develop` / `hotfix` / `hotfix/*` 以外からの Pull Request は自動的にクローズされます
-- `develop` — 統合ブランチ。機能開発はここから分岐してここへ戻します
-- `main` **から**の Pull Request も自動的にクローズされます
-
-いずれも `.github/workflows/` の GitHub Actions で強制しています。
-
-コミットメッセージは `type: summary` 形式です（`add:` `fix:` `update:` `refactor:` `remove:` `change:`）。
-
-```bash
-make check     # lint + format + 型検査 + テスト
-make audit     # 依存の既知脆弱性チェック
-make docker-build
-make tf-validate
-```
-
-### リリース
-
-リリースは、GitHub Actions の2つのワークフローを順に手動で実行します。どちらも入力はバージョンだけで、`v` を付けずに `2.1.0` のように書きます。
-
-1. **`release_create_tag`** — `main` の最新コミットに `v2.1.0` のタグを付けます。公開はまだ行いません。形式が正しいこと、`main` の `pyproject.toml` のバージョンと一致すること、同じタグがまだないことを確かめ、どれかが違えばタグを作らずに止まります。成功すると、次のワークフローへのリンクが実行結果に出ます。
-2. **`release_tag_version`** — そのタグからイメージをビルドして検査し、GHCR に公開して、最後に GitHub の Release を公開します。タグが `main` 上のコミットであること、まだリリースされていないことを先に確かめます。本文は空で作るので、必要ならあとから書きます。
-
-先に、バージョンを上げた変更（`pyproject.toml` と `uv.lock`）が `main` に入っている必要があります。
-
-リポジトリで immutable releases を有効にしてあると、Release を公開した時点でタグが固定されます。動かすことも消すこともできず、Release を消しても同じタグ名は二度と使えません。そのため Release の公開は一番最後に行い、それより前で失敗した実行は同じバージョンでやり直せます。公開したあとで直したいことが見つかったら、バージョンを上げて出し直します。公開した Release を消して同じバージョンで作り直すことはできません（タグ名が使えず、イメージだけが上書きされます）。タグも付けたら取り消せないので、タグを付けた内容そのものに問題があった場合も、次のバージョンで出し直します。
-
-`make docker-build` の前に、一度 `docker login dhi.io` が必要です。ベースイメージの Docker Hardened Images は無料ですが、取得に Docker のアカウントでのログインが要ります。公開イメージを pull して使うだけなら不要です。
+Commit messages follow a `type: summary` convention — `add:`, `fix:`, `update:`, `refactor:`,
+`remove:`, `change:`.

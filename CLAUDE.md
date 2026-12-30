@@ -466,8 +466,11 @@ image from ECR, so that path still pushes its own.
 
 ## Conventions
 
-**Language.** `README.md` is Japanese — it is the public face of a personal tool, and its
-audience reads Japanese. This file stays English, as do log messages, exception messages,
+**Language.** `README.md` is English, and its text is reviewed: the wording comes from
+`26fd51e`. Leave a sentence as it is while it is still true, and when behaviour changes,
+change only what became wrong, in the same style and with the same terms. It describes the
+app to the people who use it; release procedure and the reasons behind the implementation
+belong in this file. This file is English too, as are log messages, exception messages,
 prompts, and the comments and docstrings that sit next to code an English-speaking model
 or contributor will read. Code comments are Japanese where the surrounding code is.
 

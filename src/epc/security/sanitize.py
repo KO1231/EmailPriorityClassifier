@@ -36,6 +36,12 @@ _INVISIBLE_RE = re.compile(
 # C0/C1 controls, keeping tab and newline.
 _CONTROL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
+# Half of a UTF-16 pair on its own. Not a character, and not encodable: one of
+# these in a subject, reached through a charset such as `unicode_escape`, used
+# to stop the prompt being built at all. That failure belonged to no thread, so
+# a handful of such mails halted every run in front of everything else.
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
 # Unicode line and paragraph separators become ordinary newlines rather than
 # vanishing, so line structure survives for quote stripping.
 _LINE_SEPARATOR_RE = re.compile("[\u2028\u2029]")
@@ -78,6 +84,16 @@ class SanitisationReport(BaseModel):
         return bool(self.bidi_controls or self.invisible_chars)
 
 
+def replace_lone_surrogates(text: str) -> str:
+    """`text` with each half of a surrogate pair replaced by U+FFFD.
+
+    Half a pair is not a character and cannot be written as UTF-8, so a string
+    holding one cannot be serialised: not into a prompt, a plan file, a queue
+    message or a history record.
+    """
+    return _LONE_SURROGATE_RE.sub("\ufffd", text)
+
+
 def sanitise(
     text: str,
     *,
@@ -95,6 +111,7 @@ def sanitise(
     if not text:
         return "", report
 
+    text = replace_lone_surrogates(text)
     text = _LINE_SEPARATOR_RE.sub("\n", text)
 
     text, report.bidi_controls = _BIDI_RE.subn("", text)

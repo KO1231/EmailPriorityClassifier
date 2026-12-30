@@ -69,5 +69,15 @@ class RejectedByProviderError(ClassificationError):
     """
 
 
+class DeclinedByModelError(RejectedByProviderError):
+    """The model answered, and the answer was that it will not classify this.
+
+    A refusal arrives as a normal response, so unlike an HTTP 400 it cannot be
+    the account's state or a broken request: the provider is working, and it is
+    this content it declined. That is why it neither waits for another thread to
+    succeed before it counts, nor counts towards halting a run.
+    """
+
+
 class UnusableResponseError(ClassificationError):
     """The model answered, but not with a usable decision."""

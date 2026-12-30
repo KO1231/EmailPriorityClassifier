@@ -1,0 +1,80 @@
+name: Check the image
+description: >-
+  What the runtime image has to be, checked rather than assumed. Run on every
+  pull request, and again on the exact tree a release is built from.
+
+inputs:
+  image:
+    description: An image already loaded into the local Docker, for example epc:ci
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: The entrypoint runs and the package is importable
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        docker run --rm "$IMAGE" --version
+        docker run --rm --entrypoint python "$IMAGE" -c "import epc.pipeline, epc.classify.factory"
+
+    - name: It runs as a non-root user
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        uid=$(docker run --rm --entrypoint python "$IMAGE" -c "import os; print(os.getuid())")
+        test "$uid" = "10001" || { echo "expected uid 10001, got $uid"; exit 1; }
+
+    # Nothing in the Dockerfile sets this any more: it is the base image's own
+    # /tmp, and a dry run on ECS writes its plan there.
+    - name: That user can write to /tmp
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        docker run --rm --entrypoint python "$IMAGE" -c \
+          "import os, stat; mode = stat.S_IMODE(os.stat('/tmp').st_mode); assert mode == 0o1777, oct(mode)"
+
+    # The image has no shell to ask, so what it holds is listed from outside.
+    # The checks below pass when a pattern is *absent*, and so would pass on a
+    # listing that came out empty: one file known to be there is looked for
+    # first.
+    - name: List what the image holds
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        container=$(docker create "$IMAGE")
+        docker export "$container" | tar -t > "$RUNNER_TEMP/image-files.txt"
+        docker rm "$container" > /dev/null
+        grep -qx 'opt/venv/bin/epc' "$RUNNER_TEMP/image-files.txt"
+
+    - name: No shell, package manager or build tool reached the runtime image
+      shell: bash
+      run: |
+        if grep -E '(^|/)s?bin/(sh|bash|dash|apt|apt-get|dpkg|gcc|cc|make|uv|uvx)$' "$RUNNER_TEMP/image-files.txt"; then
+          echo "a tool that has no business in the runtime layer is in it"; exit 1
+        fi
+        # pip comes with the base image's Python and is kept patched there.
+        # The environment the program runs from must not carry one of its own.
+        if grep -E '^opt/venv/(bin/pip[0-9.]*|lib/[^/]+/site-packages/pip/)' "$RUNNER_TEMP/image-files.txt"; then
+          echo "pip was installed into the program's environment"; exit 1
+        fi
+
+    # What a `COPY . /app` would bring in. The Dockerfile names each thing it
+    # copies, and this is what catches that being loosened. It does not test
+    # .dockerignore: a checkout holds none of the files that file is there to
+    # keep out, so nothing built here could show it failing.
+    - name: Nothing personal was baked in
+      shell: bash
+      run: |
+        if grep -E '^app/(config\.yml|policy\.yml|\.env|secrets)(/|$)' "$RUNNER_TEMP/image-files.txt"; then
+          echo "personal files were copied into the image"; exit 1
+        fi
+        # The two generic templates, by name. A prompt of someone's own that
+        # got committed would ride along with them.
+        if grep -E '^app/prompts/.' "$RUNNER_TEMP/image-files.txt" | grep -vxE 'app/prompts/(system|user)\.md'; then
+          echo "the image holds a prompt other than the two generic templates"; exit 1
+        fi

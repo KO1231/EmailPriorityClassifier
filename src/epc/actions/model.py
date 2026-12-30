@@ -17,7 +17,7 @@ from epc.priority import Priority
 
 SCHEMA_VERSION = 1
 
-MutationOrigin = Literal["classified", "carried_forward"]
+MutationOrigin = Literal["classified", "carried_forward", "failed"]
 
 # Gmail system labels the verbs below manipulate.
 LABEL_STARRED = "STARRED"
@@ -65,7 +65,8 @@ class ThreadMutation(BaseModel):
     add_label_ids: list[str] = Field(default_factory=list)
     remove_label_ids: list[str] = Field(default_factory=list)
 
-    priority: Priority
+    # None only for `origin: failed`, where no priority was ever decided.
+    priority: Priority | None = None
     confidence: float = 0.0
     reason: str = ""
     signals: list[str] = Field(default_factory=list)
@@ -88,6 +89,12 @@ class ThreadMutation(BaseModel):
     # was classified and nothing else is written. Added with a default, so
     # `SCHEMA_VERSION` stands and a consumer built before it reads every
     # mutation the same way.
+    #
+    # `failed` puts the failure label on a thread that could not be classified.
+    # It has no priority, which a consumer built before it cannot read: that
+    # one mutation fails validation there and is retried or dead-lettered, and
+    # nothing else is affected. The classify task and the apply worker ship in
+    # one image, so the window is a deploy.
     origin: MutationOrigin = "classified"
 
     @property

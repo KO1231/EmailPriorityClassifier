@@ -16,7 +16,8 @@ Subcommands land alongside the code they drive. Present so far:
 
 ``epc run``
     List, classify and dispatch. ``--dry-run`` writes the planned changes to a
-    file instead of applying them; that file can then be replayed.
+    file instead of applying them; that file can then be replayed. ``--every``
+    keeps the process alive and starts a run at that interval.
 ``epc apply``
     Apply a file of planned changes — exactly what was reviewed, nothing else.
 ``epc failures``
@@ -26,16 +27,21 @@ Subcommands land alongside the code they drive. Present so far:
 import argparse
 import json
 import os
+import re
 import sys
+import threading
+import time
 from collections.abc import Sequence
+from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from epc import __version__
-from epc.errors import EpcError
-from epc.settings import CONFIG_ENV, DEFAULT_CONFIG_FILENAME, Settings, load_settings
+from epc.errors import ConfigError, CredentialError, EpcError
+from epc.settings import CONFIG_ENV, DEFAULT_CONFIG_FILENAME, Settings, load_settings, validation_problems
 
 if TYPE_CHECKING:  # pragma: no cover
     from epc.actions.model import ThreadMutation
@@ -80,6 +86,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     login = subcommands.add_parser("login", help="authorise this tool against a Gmail account")
     _add_config_option(login)
+    login.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="for a machine without a browser: print the consent URL, open it anywhere, paste the result back",
+    )
 
     run = subcommands.add_parser("run", help="classify and label threads")
     _add_config_option(run)
@@ -90,6 +101,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="write planned changes to a file instead of applying them",
     )
     run.add_argument("--limit", type=int, metavar="N", help="classify at most N threads (overrides the config)")
+    run.add_argument(
+        "--every",
+        type=_interval,
+        metavar="INTERVAL",
+        help="do not exit: start a run every INTERVAL (45s, 5m, 1h) until stopped",
+    )
 
     failures = subcommands.add_parser("failures", help="inspect or forget threads that keep failing")
     failures_actions = failures.add_subparsers(dest="failures_command", required=True)
@@ -117,6 +134,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_prompt_options(render)
 
     return parser
+
+
+_INTERVAL = re.compile(r"(\d+)([smh]?)")
+_SECONDS_PER = {"": 1, "s": 1, "m": 60, "h": 3600}
+
+
+def _interval(text: str) -> float:
+    """`45s`, `5m`, `1h`, or a bare number of seconds, as seconds."""
+    match = _INTERVAL.fullmatch(text.strip())
+    seconds = int(match[1]) * _SECONDS_PER[match[2]] if match else 0
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an interval; write it like 45s, 5m or 1h")
+    return float(seconds)
 
 
 def _add_prompt_options(parser: argparse.ArgumentParser) -> None:
@@ -188,6 +218,10 @@ def cmd_config_validate(args: argparse.Namespace) -> int:
     print(f"  search query        {settings.search_query}")
     print(f"  max threads         {settings.gmail.max_threads}")
     print(f"  llm backend         {settings.llm.backend}")
+    # Shown because they are what gets billed, and because a model left over
+    # from another backend validates cleanly and fails on every request.
+    print(f"  llm model           {settings.llm.model or '(not set)'}")
+    print(f"  reasoning effort    {settings.llm.reasoning_effort or '(not sent)'}")
     print(f"  concurrency         {settings.llm.concurrency} at {settings.llm.requests_per_min}/min")
     print(f"  budget              {settings.llm.budget.thread_tokens} tokens/thread")
     print(f"  credentials         {settings.credentials.backend}")
@@ -197,13 +231,15 @@ def cmd_config_validate(args: argparse.Namespace) -> int:
     print("\n  labels (names; IDs are resolved from the mailbox at startup)")
     for priority, name in settings.labels.by_priority.items():
         print(f"    {priority.value}  {name}")
+    if settings.labels.failed:
+        print(f"    failed  {settings.labels.failed}")
     return EXIT_OK
 
 
 def cmd_labels(args: argparse.Namespace) -> int:
     # Imported here so `config validate` stays importable without the Google
     # client libraries present.
-    from epc.gmail.labels import resolve_priority_labels
+    from epc.gmail.labels import resolve_failed_label, resolve_priority_labels
 
     settings = _load(args.config)
     client = _gmail_client(settings)
@@ -213,16 +249,20 @@ def cmd_labels(args: argparse.Namespace) -> int:
         # Here, as a deliberate setup step, and never during `run`: a dry run
         # promises to write nothing, and a label is a write.
         existing = {label.name for label in available}
-        for name in settings.labels.by_priority.values():
+        wanted = [*settings.labels.by_priority.values(), *([settings.labels.failed] if settings.labels.failed else [])]
+        for name in wanted:
             if name not in existing:
                 client.create_label(name)
                 print(f"Created label {name!r}")
         available = client.list_labels()
     resolved = resolve_priority_labels(available, settings.labels.by_priority)
+    failed_label_id = resolve_failed_label(available, settings.labels.failed)
 
-    print(f"{len(available)} labels in the mailbox. Configured priority labels resolve to:\n")
+    print(f"{len(available)} labels in the mailbox. Configured labels resolve to:\n")
     for priority, label_id in resolved.items():
         print(f"  {priority.value}  {settings.labels.by_priority[priority]:<24} {label_id}")
+    if failed_label_id is not None:
+        print(f"  failed  {settings.labels.failed:<20} {failed_label_id}")
     return EXIT_OK
 
 
@@ -234,7 +274,11 @@ def cmd_login(args: argparse.Namespace) -> int:
     # Authorise here, store wherever the backend says — so the browser flow can
     # run on a laptop and the credential land in a parameter the task reads.
     store = build_credential_store(settings)
-    authorise(store, client_secrets_file=settings.credentials.client_secrets_file)
+    authorise(
+        store,
+        client_secrets_file=settings.credentials.client_secrets_file,
+        paste_redirect=_ask_for_redirect if args.no_browser else None,
+    )
     where = (
         settings.credentials.token_file
         if settings.credentials.backend == "local"
@@ -243,6 +287,21 @@ def cmd_login(args: argparse.Namespace) -> int:
     print(f"Authorised. Credentials stored at {where}")
     print(f"Scope granted: {' '.join(SCOPES)}")
     return EXIT_OK
+
+
+def _ask_for_redirect(url: str) -> str:
+    """Show the consent URL and read back where the browser ended up."""
+    from epc.gmail.auth import PASTE_REDIRECT_URI
+
+    print("1. Open this URL in a browser on any machine and approve access:\n")
+    print(f"   {url}\n")
+    print(f"2. The browser is then sent to an address starting with {PASTE_REDIRECT_URI}")
+    print("   and fails to load it. That is expected: nothing is listening there.")
+    print("3. Copy that whole address from the address bar and paste it here.\n")
+    try:
+        return input("Redirected address: ")
+    except EOFError as exc:
+        raise CredentialError("no address was entered; `epc login --no-browser` needs an interactive terminal") from exc
 
 
 # A thread with nothing personal in it, so `prompt render` works in a fresh
@@ -318,9 +377,61 @@ def _gmail_client(settings: Settings) -> GmailClient:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.every is None:
+        return _run_once(args)
+    return _run_every(args, args.every)
+
+
+def _run_every(args: argparse.Namespace, interval: float) -> int:
+    """Run, wait, run again, until asked to stop.
+
+    This is the scheduler for a container that has nothing else to be one: the
+    image holds no cron and no shell to loop in. One process running in turn
+    also cannot overlap itself, which is what `flock` was for under cron.
+
+    Each run is a whole `epc run`, configuration and policy read afresh, so an
+    edit to either takes effect at the next run. The interval is measured from
+    start to start; a run that outlasts it is followed at once by the next.
+
+    Only a run that completes is followed by another. An error that ends a run
+    ends the process, with the same exit code a single run would give: what is
+    wrong then is the configuration, the credentials or the mailbox being out
+    of reach, and retrying is left to whatever restarts the process. Under
+    Docker that is the restart policy, which also brings it back after a reboot.
+    """
+    from epc.shutdown import shutdown_on_signal
+
+    print(f"Running every {interval:g}s until stopped.")
+    code = EXIT_OK
+    with shutdown_on_signal() as stopping:
+        while not stopping.is_set():
+            started = time.monotonic()
+            code = _run_once(args, stopping)
+            # Asked to stop while waiting, nothing is in flight: leave at once.
+            if stopping.wait(max(0.0, started + interval - time.monotonic())):
+                break
+    _say("Stopped on request.")
+    return code
+
+
+def _say(text: str = "") -> None:
+    """Print, and leave a copy in the log file if one is configured.
+
+    A container's own log goes when the container is replaced. The log file is
+    the record that stays, so the result of a run belongs in it too.
+    """
+    from epc.logging import copy_to_log_file
+
+    print(text)
+    copy_to_log_file(text)
+
+
+def _run_once(args: argparse.Namespace, stopping: threading.Event | None = None) -> int:
+    """One run. `stopping` is the caller's stop request, if it is keeping one:
+    given, this run is one of a series under `--every`."""
     from epc.backends import build_sink, build_state_store
     from epc.classify.factory import build_classifier
-    from epc.gmail.labels import resolve_priority_labels
+    from epc.gmail.labels import resolve_failed_label, resolve_priority_labels
     from epc.logging import configure_logging
     from epc.pipeline import Pipeline
     from epc.report import HistorySink, JsonlHistorySink, NullHistorySink
@@ -334,16 +445,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         log_file=settings.observability.log_file,
     )
 
+    sink_kind = settings.resolve_sink(force_dry_run=args.dry_run)
+    writes_nothing = sink_kind == "jsonl"
+    if stopping is not None and writes_nothing:
+        # Before anything is fetched. A dry run labels nothing, so nothing
+        # leaves the search: the next run finds the same mail, and pays to
+        # classify it again, and so does every run after it. It also replaces
+        # the plan file someone may be reading before they apply it. Checked on
+        # every run of the series, because the configuration is read afresh and
+        # `dry_run` can be switched on while the process is up.
+        raise ConfigError(
+            "--every cannot be combined with a dry run: a dry run labels nothing, so every run "
+            "would classify, and pay for, the same mail again. Do a dry run once, without --every."
+        )
+
     client = _gmail_client(settings)
     # Before a single thread is fetched: a configured label that does not exist
     # is a configuration error, not a surprise 1500 threads later.
-    priority_label_ids = resolve_priority_labels(client.list_labels(), settings.labels.by_priority)
+    available_labels = client.list_labels()
+    priority_label_ids = resolve_priority_labels(available_labels, settings.labels.by_priority)
+    failed_label_id = resolve_failed_label(available_labels, settings.labels.failed)
 
     renderer = _renderer(args)
     classifier = build_classifier(settings, renderer)
 
-    sink_kind = settings.resolve_sink(force_dry_run=args.dry_run)
-    writes_nothing = sink_kind == "jsonl"
     sink = build_sink(settings, gmail_client=client, force_dry_run=args.dry_run)
 
     state = build_state_store(settings)
@@ -353,13 +478,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         else NullHistorySink()
     )
 
-    with shutdown_on_signal() as stopping:
+    with ExitStack() as stack:
+        if stopping is None:
+            stopping = stack.enter_context(shutdown_on_signal())
         pipeline = Pipeline(
             settings=settings,
             client=client,
             classifier=classifier,
             sink=sink,
             priority_label_ids=priority_label_ids,
+            failed_label_id=failed_label_id,
             state_store=state,
             history=history,
             shutdown=stopping,
@@ -370,25 +498,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Printed after the run rather than before, so that a run with nothing to
     # do — most of them, on a one-minute schedule — leaves a single line.
     if summary.nothing_to_do:
-        print(summary.render_idle())
+        _say(summary.render_idle())
         return EXIT_OK
 
-    print(f"Query: {pipeline.search_query()}")
+    _say(f"Query: {pipeline.search_query()}")
     if writes_nothing:
-        print(f"Dry run - planned changes go to {settings.dispatch.jsonl_path}, nothing is applied.")
+        _say(f"Dry run - planned changes go to {settings.dispatch.jsonl_path}, nothing is applied.")
     elif sink_kind == "sqs":
-        print(f"Dispatching to {settings.dispatch.queue_url}; another process applies them.")
-    print()
-    print(summary.render())
+        _say(f"Dispatching to {settings.dispatch.queue_url}; another process applies them.")
+    _say()
+    _say(summary.render())
     if summary.interrupted:
-        print("\nStopped on request. Everything already classified was flushed;")
-        print("the rest still has no label, so it comes back next run.")
+        _say("\nStopped on request. Everything already classified was flushed;")
+        _say("the rest still has no label, so it comes back next run.")
     elif summary.halted:
-        print("\nStopped starting new classifications after too many failures in a row.")
-        print("Everything already classified was flushed; the rest comes back next run.")
+        _say("\nStopped starting new classifications after too many failures in a row.")
+        _say("Everything already classified was flushed; the rest comes back next run.")
 
     if writes_nothing:
-        print(f"\nReplay with:  epc apply {settings.dispatch.jsonl_path}")
+        _say(f"\nReplay with:  epc apply {settings.dispatch.jsonl_path}")
     return EXIT_PARTIAL if summary.had_failures else EXIT_OK
 
 
@@ -417,7 +545,7 @@ def _classifier_version(settings: Settings, renderer: PromptRenderer) -> str:
 
 def cmd_failures_list(args: argparse.Namespace) -> int:
     from epc.backends import build_state_store
-    from epc.state import SKIP_AFTER_ATTEMPTS
+    from epc.state import CONFIRM_AFTER, SKIP_AFTER_ATTEMPTS
 
     settings = _load(args.config)
     recorded = build_state_store(settings).load()
@@ -431,18 +559,30 @@ def cmd_failures_list(args: argparse.Namespace) -> int:
             print(f"{len(recorded.failures)} failure(s) were recorded under {recorded.classifier}.")
             print(f"The model, its settings or the prompt has changed since ({current}); all are retried next run.")
         else:
-            print(f"{len(recorded.failures)} failure(s) are past the 30-day limit; all are retried next run.")
+            print(f"{len(recorded.failures)} failure(s) are past the 5-day limit; all are retried next run.")
         return EXIT_OK
     if not state.failures:
         print("No recorded failures.")
         return EXIT_OK
 
-    skipped = set(state.skipped())
     print(f"{len(state.failures)} recorded failure(s), recorded under {state.classifier or 'an unknown classifier'}:\n")
     for thread_id, record in sorted(state.failures.items(), key=lambda item: item[1].first_failed_at):
-        status = "skipped" if thread_id in skipped else f"retrying ({record.attempts}/{SKIP_AFTER_ATTEMPTS})"
+        match state.standing(thread_id, record.history_id):
+            case "skip":
+                status = "skipped"
+            case "hold":
+                again = record.first_failed_at + CONFIRM_AFTER
+                status = f"waiting; tried once more after {again:%Y-%m-%d %H:%M} UTC"
+            case "confirm":
+                status = "tried once more on the next run"
+            case _:
+                status = f"retrying ({record.attempts}/{SKIP_AFTER_ATTEMPTS})"
         print(f"  {thread_id}  since {record.first_failed_at:%Y-%m-%d}  {status}")
-    print("\nA thread comes back when it changes in Gmail, when the model or prompt changes, or after 30 days.")
+    print("\nA thread comes back when it changes in Gmail, when the model or prompt changes,")
+    print("or 5 days after it last failed.")
+    if settings.labels.failed:
+        print(f"One that fails its one more attempt is labelled {settings.labels.failed!r} and leaves this list;")
+        print("it comes back when that label is removed in Gmail.")
     return EXIT_OK
 
 
@@ -552,10 +692,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handler(args)
     except ValidationError as exc:
         print(f"{_config_source(args.config)}: invalid\n\n{exc}", file=sys.stderr)
+        # Where and what, without the values.
+        _record_fatal(args, f"{_config_source(args.config)}: invalid ({validation_problems(exc)})")
         return EXIT_FATAL
     except EpcError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        _record_fatal(args, str(exc))
         return EXIT_FATAL
+
+
+# What compose.yaml sets, read here by name for the one case where the
+# configuration that would say it cannot be read.
+_LOG_FILE_ENV = "EPC__OBSERVABILITY__LOG_FILE"
+
+
+def _record_fatal(args: argparse.Namespace, text: str) -> None:
+    """Leave the error that ended the command in the log file, with its time.
+
+    This is what explains, weeks later, why a service kept restarting: the
+    container's own log is gone by then. Dated here, since nothing else on the
+    line is.
+
+    The log file is normally named by the configuration, and the commonest
+    error of all is a configuration that will not load. For a run, the file
+    named in the environment is used when nothing else has set one up, so that
+    case leaves a line too, on every restart.
+    """
+    from epc.logging import configure_logging, copy_to_log_file, has_log_file
+
+    named = os.environ.get(_LOG_FILE_ENV)
+    if not has_log_file() and args.command == "run" and named:
+        try:
+            configure_logging(log_file=Path(named))
+        except OSError:
+            return
+    # One line: a YAML error is several, and this file is read with grep.
+    copy_to_log_file(f"{datetime.now().astimezone():%Y-%m-%d %H:%M:%S%z} error: {' '.join(text.split())}")
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from epc.classify.budget import ThreadPayload
 from epc.errors import ConfigError
@@ -104,7 +104,14 @@ POLICY_ENV = "EPC_POLICY_YAML"
 
 
 def load_policy(path: Path) -> Policy:
-    """Load personal guidance. An absent file is normal, not an error."""
+    """Load personal guidance. An absent file is normal, not an error.
+
+    Something there that is not a file is an error. Docker creates a directory
+    for a bind mount whose source is missing, and read as "no policy" that
+    would classify a whole mailbox without the owner's rules and say nothing.
+    """
+    if path.exists() and not path.is_file():
+        raise ConfigError(f"{path} is not a file; create it as a file (it may be empty) or remove it")
     if not path.is_file():
         return Policy()
     return load_policy_text(path.read_text(encoding="utf-8"), source=str(path))
@@ -112,9 +119,14 @@ def load_policy(path: Path) -> Policy:
 
 def load_policy_text(text: str, *, source: str = POLICY_ENV) -> Policy:
     """Personal guidance from YAML text rather than a file."""
-    from epc.settings import parse_yaml_mapping
+    from epc.settings import parse_yaml_mapping, validation_problems
 
-    return Policy(**parse_yaml_mapping(text, source=source))
+    try:
+        return Policy(**parse_yaml_mapping(text, source=source))
+    except ValidationError as exc:
+        # Named as the policy's. Left to the caller, it is reported as an error
+        # in the configuration, which sends whoever reads it to the wrong file.
+        raise ConfigError(f"{source}: invalid ({validation_problems(exc)})") from exc
 
 
 class RenderedPrompt(BaseModel):

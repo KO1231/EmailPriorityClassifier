@@ -164,3 +164,21 @@ def test_sections_are_immutable(config_file: Path) -> None:
     settings = load_settings(config_file)
     with pytest.raises(ValidationError):
         settings.gmail.max_threads = 1
+
+
+def with_failed(tmp_path: Path, name: str) -> Settings:
+    path = tmp_path / "config.yml"
+    path.write_text(f'labels: {{p1: "#/P1", p2: "#/P2", p3: "#/P3", failed: "{name}"}}\n', encoding="utf-8")
+    return load_settings(path)
+
+
+def test_a_failure_label_is_optional(config_file: Path, tmp_path: Path) -> None:
+    assert load_settings(config_file).labels.failed is None
+    assert with_failed(tmp_path, "#/Failed").labels.failed == "#/Failed"
+
+
+@pytest.mark.parametrize("name", ["#/P2", "", "  "], ids=["a-priority-label", "empty", "blank"])
+def test_the_failure_label_has_to_be_a_label_of_its_own(tmp_path: Path, name: str) -> None:
+    """Shared with a priority, a failed thread would read as classified."""
+    with pytest.raises(ValidationError, match=r"labels\.failed"):
+        with_failed(tmp_path, name)

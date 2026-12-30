@@ -19,8 +19,12 @@ re-prompts for consent. There is consequently nothing to migrate out of the old
 """
 
 import json
+import re
+import secrets
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import parse_qs, urlsplit
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -129,8 +133,31 @@ def load_credentials(store: CredentialStore) -> Credentials:
     return credentials
 
 
-def authorise(store: CredentialStore, *, client_secrets_file: Path) -> Credentials:
-    """Run the consent flow in a browser and store what it grants.
+# Where Google sends the browser when the consent screen is on another machine.
+# A Desktop OAuth client may redirect to any loopback port, registered or not.
+# Nothing has to listen on it: the address the browser ends up at is the answer,
+# and a "cannot connect" page under it is the expected sight.
+PASTE_REDIRECT_URI = "http://localhost:8914/"
+
+_ERROR_CODE_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def authorise(
+    store: CredentialStore,
+    *,
+    client_secrets_file: Path,
+    paste_redirect: Callable[[str], str] | None = None,
+) -> Credentials:
+    """Run the consent flow and store what it grants.
+
+    With a browser on this machine, the flow opens it and listens for the
+    answer. On a machine without one — a VPS over SSH — pass `paste_redirect`:
+    it is given the consent URL to show, and returns the address the browser
+    was redirected to, pasted back by the person who opened it elsewhere. The
+    credential is then issued where it will be used, with no file to copy.
+
+    Google's device flow would be the obvious tool for that and is not
+    available: it does not grant Gmail scopes.
 
     Deliberately does not read what is already stored. `epc login` is the
     recovery for every broken-credential error `load_credentials` raises — an
@@ -145,13 +172,77 @@ def authorise(store: CredentialStore, *, client_secrets_file: Path) -> Credentia
     # screen is actually shown, and skips the screen for an app the account has
     # already approved. Without this, logging in again to replace an expired
     # token could come back without a new one.
-    credentials = flow.run_local_server(prompt="consent")
+    if paste_redirect is None:
+        credentials = flow.run_local_server(prompt="consent")
+    else:
+        credentials = _authorise_by_pasting(flow, paste_redirect)
     if not credentials.refresh_token:
         # Storing this would look like success and fail on the first run.
         raise CredentialError("Google did not issue a refresh token; nothing was stored")
 
     store.store(serialise(credentials))
     return credentials
+
+
+def _authorise_by_pasting(flow: InstalledAppFlow, paste_redirect: Callable[[str], str]) -> Credentials:
+    """The consent flow with the browser on a different machine.
+
+    The code that comes back is useless on its own: the flow sends a PKCE
+    challenge with the request and keeps the verifier here, so whatever else
+    might see the redirect on the other machine cannot redeem it.
+    """
+    flow.redirect_uri = PASTE_REDIRECT_URI
+    url, state = flow.authorization_url(prompt="consent")
+    code = code_from_redirect(paste_redirect(url), expected_state=state)
+    try:
+        flow.fetch_token(code=code)
+    except Exception as exc:  # oauthlib and requests raise a wide range here
+        # Only the type is passed on: the message can quote the request, which
+        # carries the code. The wording covers both ways this goes wrong —
+        # Google refusing the code, and never reaching Google at all.
+        raise CredentialError(
+            f"the authorisation code could not be exchanged for a token ({type(exc).__name__}). "
+            "If that is a connection error, check that this machine can reach oauth2.googleapis.com. "
+            "Otherwise run `epc login --no-browser` again: a code works once, and for a few minutes"
+        ) from exc
+    return flow.credentials
+
+
+def code_from_redirect(pasted: str, *, expected_state: str) -> str:
+    """The authorisation code out of a pasted redirect address.
+
+    The whole address is required, not the bare code, because `state` is what
+    ties the answer to the request this process made. An address left over from
+    an earlier attempt, or one somebody else supplied, fails here and not at
+    Google with a message nobody can act on.
+    """
+    not_an_address = CredentialError(
+        "no authorisation code in what was pasted; paste the whole address the browser "
+        f"ended up at, starting with {PASTE_REDIRECT_URI}"
+    )
+    try:
+        query = parse_qs(urlsplit(pasted.strip()).query)
+    except ValueError as exc:
+        # `urlsplit` rejects some malformed hosts outright, e.g. an unclosed `[`.
+        raise not_an_address from exc
+    if "error" in query:
+        # e.g. `access_denied`, when Cancel was pressed on the consent screen.
+        # Reduced to the characters an OAuth error code is made of: this is
+        # pasted text on its way to a terminal, and it may not be Google's.
+        reason = _ERROR_CODE_CHARS.sub("", query["error"][0])[:80] or "no reason given"
+        raise CredentialError(f"authorisation was not granted: {reason}")
+    code = query.get("code", [""])[0]
+    if not code:
+        raise not_an_address
+    # As bytes: `compare_digest` refuses a `str` holding anything but ASCII, and
+    # what was pasted can hold anything — under a C locale, bytes that are not
+    # characters at all, which is what `errors="replace"` is for.
+    pasted_state = query.get("state", [""])[0].encode("utf-8", errors="replace")
+    if not secrets.compare_digest(pasted_state, expected_state.encode("utf-8")):
+        raise CredentialError(
+            "the pasted address belongs to a different login attempt; run `epc login --no-browser` again"
+        )
+    return code
 
 
 class SsmCredentialStore:

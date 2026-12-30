@@ -4,7 +4,7 @@
 
 件名・本文・送信者・Gmail のカテゴリ・自分で付けたラベルを見て判断します。判断の基準はプロンプトに書いてあり、自由に書き換えられます（「大学からのメールは常に P1」など）。
 
-OpenAI・Amazon Bedrock・ローカルの OpenAI 互換サーバ（LM Studio 等）を切り替えられます。クラウドの高性能モデルを使うことも、**メールを一切外に出さずに**手元のモデルだけで完結させることもできます。
+OpenAI・Claude API（Anthropic）・Amazon Bedrock・ローカルの OpenAI 互換サーバ（LM Studio 等）を切り替えられます。クラウドの高性能モデルを使うことも、**メールを一切外に出さずに**手元のモデルだけで完結させることもできます。
 
 <img width="756" height="411" alt="email_priority_classifier" src="https://github.com/user-attachments/assets/ed5db17a-f8bb-45d2-94da-9ceae2ae6298" />
 
@@ -44,7 +44,7 @@ Gmail のフィルタが答えるのは「この条件に一致するか？」�
 
 ## 動作の流れ
 
-1回の起動が1バッチです。起動して、見つけたものを仕分けて、ラベルを付けて、終了します。常駐しません。
+1回の起動が1バッチです。起動して、見つけたものを仕分けて、ラベルを付けて、終了します。`--every` を付けると、終了せずに一定の間隔でこれを繰り返します。
 
 ```
   config.yml + .env
@@ -61,8 +61,8 @@ Gmail のフィルタが答えるのは「この条件に一致するか？」�
   └────────┬─────────┘
            ▼
   ┌──────────────────┐
-  │ スレッド一覧      │  in:inbox から、既に P1/P2/P3 が付いたものを除外。
-  │                  │  前回の続きがあれば「何が変わったか」だけ訊く
+  │ スレッド一覧      │  in:inbox から、既に P1/P2/P3 や失敗ラベルが付いた
+  │                  │  ものを除外。毎回この検索をやり直す
   └────────┬─────────┘
            ▼
   ┌──────────────────┐
@@ -132,13 +132,17 @@ Gmail のフィルタが答えるのは「この条件に一致するか？」�
 
 分類器のインターフェースは1つだけです。スレッドが入って、優先度が出る。
 
-OpenAI・Bedrock・ローカルサーバの切り替えは設定1行で、他のどこもその違いを知りません。
+OpenAI・Claude API・Bedrock・ローカルサーバの切り替えは設定1行で、他のどこもその違いを知りません。
 
 ### コストは一級の制約
 
 受信トレイは大きく、LLM 呼び出しは無料ではありません。
 
 スレッドは送る前にトークン予算に収め、スレッド内の前のメッセージと重複する引用は落とし、並行数と毎分リクエスト数を設定でき、1回の実行で処理する件数に上限があります。毎回の検索は**優先度ラベルの付いたスレッドを除外する**ので、返ってくるのはまだラベルのないスレッドだけです。新着のない定期実行は、一覧を1回取得するだけで終わります。
+
+`backend: anthropic` は、モデルと `reasoning_effort` を書かなければ `claude-haiku-5-5` を `medium` で使います。上位のモデルはトークン単価が20〜40倍なので、変えるときは `--limit` を付けた実行で費用を確かめてからにしてください。
+
+このバックエンドでは、どのスレッドでも同じ内容になるシステムプロンプトをプロンプトキャッシュに載せます。実行の最初の応答が始まったあとは、その部分が入力単価の数分の一で済みます。キャッシュから読んだ量は、実行結果の `tokens` 行に出ます。現行のモデルでは効きますが、古いモデルにはプロンプトが最低の長さに届かず、キャッシュされないものがあります。
 
 ---
 
@@ -165,6 +169,7 @@ OpenAI・Bedrock・ローカルサーバの切り替えは設定1行で、他の
 - Gmail API を有効にした Google Cloud プロジェクトと、**デスクトップアプリ**種別の OAuth クライアント
 - 以下のいずれか
   - OpenAI の API キー
+  - Anthropic（Claude API）の API キー
   - Bedrock にアクセスできる AWS 認証情報
   - ローカルの OpenAI 互換サーバ（LM Studio 等）
 
@@ -175,7 +180,7 @@ OpenAI・Bedrock・ローカルサーバの切り替えは設定1行で、他の
 1. （pyenv を使っていて Python 3.14 が未導入なら）
 
    ```bash
-   pyenv install 3.14.5
+   pyenv install 3.14.11
    ```
 
 2. クローン
@@ -208,6 +213,25 @@ OpenAI・Bedrock・ローカルサーバの切り替えは設定1行で、他の
    uv run epc labels --create   # まだないラベルを作る場合
    ```
 
+   **ブラウザのないマシン（VPS など）では `--no-browser` を付けます。** 手元でログインして `token.json` を転送する必要はありません。
+
+   ```bash
+   uv run epc login --no-browser
+   ```
+
+   表示された URL を**手元のブラウザ**で開いて許可すると、ブラウザは `http://localhost:8914/?...` に飛ばされて接続エラーになります。これは想定どおりです（その場所では何も待ち受けていません）。アドレスバーの URL を丸ごとコピーして、VPS の端末に貼り付ければ完了です。認証情報は使うマシンの上で発行され、`secrets/token.json` に直接保存されます。
+
+   コンテナだけで運用している場合は、このときだけ `secrets/` を書き込み可能にして同じコマンドを実行します。`secrets/` はコンテナのユーザー（UID 10001）が書き込める必要があります。用意のしかたは「ビルドせずにコンテナで使う」にあります。
+
+   ```bash
+   docker run --rm -it \
+     -v "$PWD/config.yml:/app/config.yml:ro" \
+     -v "$PWD/secrets:/app/secrets" \
+     ghcr.io/ko1231/emailpriorityclassifier:latest login --no-browser
+   ```
+
+   Google のデバイスフロー（テレビ等で使う、コードを入力する方式）は Gmail のスコープを許可していないため使えません。`credentials.backend: ssm` にしている場合は、どこで `epc login` を実行しても認証情報はパラメータストアに直接書かれるので、やはり転送は不要です。
+
 ---
 
 ## 設定
@@ -219,6 +243,7 @@ labels:                     # 表示名だけ。ID は起動時に解決する
   p1: "#/P1"
   p2: "#/P2"
   p3: "#/P3"
+  # failed: "#/Failed"      # 任意。内容が原因で分類できなかったスレッドに付けるラベル
 
 gmail:
   query: "in:inbox"
@@ -226,7 +251,7 @@ gmail:
   max_threads: 1500         # 1回に分類する上限。残りは次の実行が続ける
 
 llm:
-  backend: openai           # openai | bedrock | local
+  backend: openai           # openai | anthropic | bedrock | local
   model: gpt-5.4-mini
   reasoning_effort: low
   concurrency: 15
@@ -247,7 +272,7 @@ dry_run: false              # dispatch より優先される。Gmail に一切�
 
 ### 秘密情報
 
-`config.yml` には絶対に書きません。`OPENAI_API_KEY` などは環境変数から（`.env.example` 参照）、Gmail の認証情報は認証バックエンドが保持します（ローカルでは JSON ファイル、AWS ではパラメータストア）。
+`config.yml` には絶対に書きません。`OPENAI_API_KEY` や `ANTHROPIC_API_KEY` などは環境変数から（`.env.example` 参照）、Gmail の認証情報は認証バックエンドが保持します（ローカルでは JSON ファイル、AWS ではパラメータストア）。
 
 OpenAI のキーは **`api.responses.write` と `api.responses.read` があれば足ります**。より広い `model.request` は不要です。
 
@@ -297,7 +322,96 @@ uv run epc failures list      # 失敗が続いてスキップしているスレ
 uv run epc failures clear     # その記録を消して、次の実行で再試行させる
 ```
 
-終了コードは `0` 正常、`1` 致命的（設定・認証情報）、`2` 部分的（一部のスレッドを落としたが実行は完走）。常駐しないバッチなので、cron / launchd / systemd timer から回してください。
+終了コードは `0` 正常、`1` 致命的（設定・認証情報）、`2` 部分的（一部のスレッドを落としたが実行は完走）。
+
+定期的に回す方法は2つあります。cron / launchd / systemd timer から `epc run` を起動するか、`--every` で常駐させるかです。
+
+```bash
+uv run epc run --every 5m     # 5分おきに実行し続ける（45s / 5m / 1h、数字だけなら秒）
+```
+
+間隔は開始から開始までです。実行が間隔より長引いたときは、終わりしだい次を始めます。1つのプロセスが順番に実行するので、同時に2つ走ることはありません。`config.yml` と `policy.yml` は毎回読み直すので、書き換えれば次の実行から効きます。止めるときは Ctrl-C か `SIGTERM` で、待機中ならすぐに、実行中なら分類済みの分を書き出してから終わります。
+
+`--every` は dry run とは組み合わせられず、エラーで止まります。dry run はラベルを付けないので、繰り返すと同じメールを毎回分類することになるためです。
+
+設定の誤りや認証の失効などで実行そのものが失敗したときは、繰り返さずに終了コード `1` で終わります。再起動は、起動した側（Docker の再起動設定や systemd）に任せます。
+
+### ビルドせずにコンテナで使う
+
+リリースのたびに、CI がイメージをビルドして GitHub Container Registry に公開します。使う側は pull するだけで、Python も uv もリポジトリのクローンも要りません。x86 と ARM の両方があります。
+
+```bash
+docker pull ghcr.io/ko1231/emailpriorityclassifier:latest
+```
+
+必要なのは `compose.yaml` と、その隣に置く自分のファイルだけです。Linux のサーバでは、次の順で用意します。
+
+```bash
+mkdir epc && cd epc
+base=https://raw.githubusercontent.com/KO1231/EmailPriorityClassifier/main
+curl -fsSLO "$base/compose.yaml"
+curl -fsSL  "$base/config.yml.example" -o config.yml   # 中身を自分用に埋める
+curl -fsSL  "$base/.env.example"       -o .env         # API キーを書く
+touch policy.yml                                       # 個人ルールがなければ空のままでよい
+chmod 600 .env                                         # API キーが入るので本人だけ読めるように
+chmod 644 config.yml policy.yml                        # コンテナのユーザーから読める必要がある
+mkdir -p secrets log .state
+cp /path/to/client_secrets.json secrets/               # Gmail の OAuth クライアント
+sudo chown -R 10001:10001 secrets log .state
+```
+
+最後の `chown` が要るのは、**コンテナが UID 10001 で動く**からです。`log/` と `.state/` に書けないと実行が失敗し、`secrets/` の中身が読めないと認証できません。`config.yml` と `policy.yml` は**ファイルとして先に作っておきます**。無いまま起動すると、Docker が同じ名前のディレクトリを作ってしまい、起動時にエラーになります。`.env` は Docker が読んでコンテナに渡すので、所有者を変える必要はありません。
+
+ログインは、上の「認証」にある `docker run ... login --no-browser` で行います。コンテナの中で実行するので、`secrets/token.json` は最初から UID 10001 の持ち物になります。ホスト側で `epc login` して作った `token.json` は本人しか読めない権限（0600）なので、そのままではコンテナから読めません。
+
+あとは `.env` に公開イメージの名前を書いて実行します。`.env` は Compose も読むので、どのシェルから実行しても同じイメージが使われます。`export` で指定すると、そのシェルでしか効きません。最初に一度、設定したラベルを作ります。
+
+```bash
+echo 'EPC_IMAGE=ghcr.io/ko1231/emailpriorityclassifier:latest' >> .env
+docker compose pull
+docker compose run --rm epc labels --create     # 最初の一度だけ
+docker compose run --rm epc run --dry-run
+```
+
+イメージにはシェルもパッケージマネージャも入っていません（ベースは Docker Hardened Images です）。`docker run --entrypoint sh` で中に入ることはできません。Python は入っているので、中を調べるときは `--entrypoint python` を使ってください。
+
+### コンテナで常駐させる
+
+`compose.yaml` は、`docker compose up -d` で常駐するようになっています。中身は `epc run --every` です。
+
+```bash
+docker compose up -d            # 起動。以後、1分おきに実行する
+docker compose logs -f epc      # 実行結果を見る
+docker compose ps               # 動いているか
+docker compose stop             # 止める（実行中の分類は書き出してから止まる）
+```
+
+間隔は `.env` の `EPC_INTERVAL` で変えます（`45s` / `5m` / `1h`）。書き換えたら、もう一度 `docker compose up -d` を実行してください。
+
+```bash
+EPC_INTERVAL=5m
+```
+
+- **サーバを再起動しても戻ります。** `restart: unless-stopped` を付けてあります。`docker compose stop` で止めたものは、再起動後も止まったままです。
+- **設定の誤りや認証の失効では、直すまで起動し直しを繰り返します。** 間隔は最大で1分ほどです。`docker compose ps` に `Restarting` と出て、`docker compose logs` に原因が出ます。直せば、次の起動から動きます。
+- **`config.yml` と `policy.yml` は毎回読み直します。** ただし、ファイルを作り直して置き換えるエディタ（vim や `sed -i`）で編集した場合は、コンテナからは古い内容が見えたままになります。そのときは `docker compose restart epc` を実行してください。
+- **ログは `log/epc.log` に残ります。** 各実行の結果と、警告・エラーが入ります。ホスト側の `log/` に書くので、コンテナを作り直しても消えません。5 MB ごとに切り替わり、古いものは gzip にして20個まで残します（`epc.log.1.gz` が一番新しいもの）。`zcat log/epc.log.3.gz` や `zgrep` で読めます。
+- **`docker compose logs` で見えるのは、今のコンテナの分だけです。** こちらは Docker が持っていて、`docker compose up -d` でコンテナを作り直すと消えます。10 MB のファイル5つまでです。
+- **1回だけ実行する `docker compose run --rm epc run --dry-run` は、これまでどおり使えます。**
+- **dry run のままでは常駐できません。** `config.yml` が `dry_run: true` だと、起動時にエラーで止まります。dry run はラベルを付けないので、常駐させると同じメールを毎回分類して課金し続けるためです。dry run は1回だけの実行で使ってください。
+
+cron から `docker compose run` を毎分起動していた場合は、その行を消して `docker compose up -d` に替えられます。`flock` による重複防止も、出力のファイルへのリダイレクトも要りません。
+
+イメージには、リリースごとに次のタグが付きます。
+
+| タグ | 指すもの |
+|:---|:---|
+| `2.1.0` | そのリリース。以後動かしません |
+| `2.1` | 2.1 系の最新 |
+| `2` | 2 系の最新 |
+| `latest` | 全体で一番新しいリリース |
+
+中身を完全に固定したいときは digest（`@sha256:...`）で指定してください。各リリースの digest は、GitHub の Release に添付している `image-digest.txt` に書いてあります。
 
 ---
 
@@ -317,7 +431,7 @@ src/epc/
 ├── state.py          失敗が続くスレッドの記録
 ├── report.py         分類履歴
 ├── gmail/            auth · client · query · mime · labels · models
-├── classify/         budget · prompt · base · openai/bedrock/local
+├── classify/         budget · prompt · base · openai/anthropic/bedrock/local
 ├── security/         sanitize · detect
 ├── actions/          model · rules · planner
 └── dispatch/         sink · applier · sqs
@@ -331,7 +445,7 @@ tests/                unit · integration · injection · fixtures（全て合�
 
 ## プライバシーとデータの扱い
 
-**外に出るもの。** `backend: openai` の場合、予算内に収めたスレッドの抜粋（ヘッダと、重複する引用を落とした本文）が OpenAI API に送られます。`store: false` を付けているので、**プロバイダ側に保持を依頼しません**。`backend: bedrock` なら送り先が AWS になります。`backend: local` なら**何も外に出ません**。
+**外に出るもの。** `backend: openai` の場合、予算内に収めたスレッドの抜粋（ヘッダと、重複する引用を落とした本文）が OpenAI API に送られます。`store: false` を付けているので、**プロバイダ側に保持を依頼しません**。`backend: anthropic` なら送り先が Anthropic API になります。こちらにはリクエスト単位で保持を断る指定がなく、保持の扱いは Anthropic 側の組織の設定と、使うモデルで決まります。`claude-opus-5-6` など一部のモデルは、30日間の保持が前提です。`backend: bedrock` なら送り先が AWS になります。`backend: local` なら**何も外に出ません**。
 
 **保存されるもの。** OAuth トークン（`secrets/token.json`、本人のみ読み取り可、永続フィールドのみで短命なアクセストークンは含まない）、アプリケーションログ、そして**明示的に有効にした場合のみ**分類履歴。
 
@@ -346,8 +460,9 @@ tests/                unit · integration · injection · fixtures（全て合�
 - **初回のコストは、受信トレイにあるラベルなしスレッドの数で決まります。** 大きな受信トレイでの初回は、古いメールも含めて `max_threads` まで分類し、残りは次の実行が続けます。最初の数回は `max_threads` を下げて実際のコストを見てから広げるのが安全です。一巡した後の定期実行は新着の分だけです。
 - **ラベルを外せば分類し直します。** 判断基準やプロンプトを変えた後、Gmail で該当スレッドの優先度ラベルを外すと、何年前のメールでも次の実行で新しい基準で分類されます。`extra_query` に `newer_than:14d` のような期間制限を付けると、それより古いメールではこれが効かなくなります。
 - **中断しても壊れません。** 分類済みの結果は停止要求を受けても書き出され、処理できなかった分はラベルがないままなので次回また来ます。
-- **失敗はスレッド単位です。** 失敗したスレッドは次の実行で再試行され、残りは続行します。プロバイダが内容を拒否したなど**そのスレッド自体が原因の失敗**が2回続き、その間に他のメールが正常に分類されていれば、以降はスキップします。スレッドに変化があったとき、モデルやプロンプトを変えたとき、30日経ったときにまた試します。障害や通信エラーによる失敗では、スキップは起きません。
+- **失敗はスレッド単位です。** 失敗したスレッドは次の実行で再試行され、残りは続行します。プロバイダが内容を拒否したなど**そのスレッド自体が原因の失敗**が2回の実行で続くと、そのスレッドはいったん保留になり、最初の失敗から1時間は試しません（その間の課金もありません）。1時間たったらもう一度だけ試し、それも失敗して、分類そのものは正常に動いていると確かめられたときに、以降スキップします。数分の障害で正常なメールがスキップされないようにするための手順です。スレッドに変化があったとき、モデルやプロンプトを変えたとき、最後の失敗から5日たったときにまた試します。障害や通信エラー、API の利用上限による失敗は、回数に数えません。
 - **本文は削りすぎないことを優先しています。** 引用を落とすのは、同じ文面がスレッド内の前のメッセージに実際にあると確かめられたときだけです。途中から CC に入ったメールや、元のメッセージが削除された返信では、引用もそのまま送ります。署名は落としません（`--` は区切り線にも使われるため）。1通あたりの文字数の上限を超えたときは、引用行から先に削ります。
+- **失敗ラベルを設定すると、分類できなかったスレッドが Gmail 上で分かります。** `labels.failed` にラベル名を書くと、上の3回目の失敗でスキップする代わりにそのラベルを付けます。付いたスレッドは検索対象から外れ、**Gmail でそのラベルを外すと次の実行で再試行します**。スレッドに新しい返信が届いたときも再試行し、分類できたら失敗ラベルは外します。ラベルは `epc labels --create` で作れます。これは「分類できなかった」という結果を表すラベルで、未処理のメールに付くことはありません。ラベル名は `#/Failed` のように、空白や日本語を含まないものにしてください（それらを含む名前を検索から除外できるかは未確認です）。
 - **手で直した判定は残ります。** 手でラベルを変えたスレッドは、以降の実行対象から外れます。
 - **ラベル付きスレッドに後から届いた返信には、そのスレッドのラベルを付けます。** Gmail のラベルはメッセージ単位なので、付けないと返信のたびにそのスレッドが検索に戻ってきてしまうためです。付けるのはすでに付いている優先度ラベルだけで、優先度の判定し直しやアクションは行いません。優先度ラベルが2つ付いているスレッドには何もしません。
 
@@ -355,9 +470,11 @@ tests/                unit · integration · injection · fixtures（全て合�
 
 ## 現状
 
-ローカルでもコンテナでも動きます。AWS 側は Terraform に記述してあります（ECR のイメージ、定期実行される Fargate タスク、FIFO キュー、ラベル変更を適用する Lambda）。
+ローカルでもコンテナでも動きます。コンテナイメージは GitHub Container Registry に公開しています。AWS 側は Terraform に記述してあります（ECR のイメージ、定期実行される Fargate タスク、FIFO キュー、ラベル変更を適用する Lambda）。
 
-AWS では `config.yml` と `policy.yml` をイメージに入れず、パラメータストアに置きます。ECS が起動時に環境変数 `EPC_CONFIG_YAML` / `EPC_POLICY_YAML` として注入するので、同じイメージをどの環境でも使えます。パラメータの中身は Terraform を通さず、`terraform output next_steps` に出る `aws ssm put-parameter` で入れてください（Terraform を通すと state ファイルに平文で残るため）。Gmail の認証情報はパラメータストアのほか、`credentials.backend: secrets_manager` で Secrets Manager にも置けます。
+AWS では `config.yml` と `policy.yml` をイメージに入れず、パラメータストアに置きます。ECS が起動時に環境変数 `EPC_CONFIG_YAML` / `EPC_POLICY_YAML` として注入するので、同じイメージをどの環境でも使えます。パラメータの中身は Terraform を通さず、`terraform output next_steps` に出る `aws ssm put-parameter` で入れてください（Terraform を通すと state ファイルに平文で残るため）。Terraform はプレースホルダーを書き込み専用の引数（`value_wo`）で作るので、あとから入れた実値が state に読み戻されることもありません。
+
+**v2.0.x の環境をこの版に上げるときは注意が要ります。** 最初の `terraform apply` で、Gmail の認証情報・API キー・`config`・`policy` の各パラメータが**プレースホルダーで上書きされます**。定期実行を止めてから apply し、`next_steps` のとおりに全部入れ直してから戻してください。`policy` は空でも動いてしまうので、入れ忘れに気づきにくい点に注意してください。それまでの state には実値が残っているので、state の古いバージョンの削除と、キーの再発行も行ってください。Gmail の認証情報はパラメータストアのほか、`credentials.backend: secrets_manager` で Secrets Manager にも置けます。
 
 **未実装**: 評価（eval）の仕組み。プロンプトの変更が良くなったのか悪くなったのかを測れるようにするものです。判断基準をこれから調整していく段階になったら作る価値があります。
 
@@ -381,3 +498,16 @@ make audit     # 依存の既知脆弱性チェック
 make docker-build
 make tf-validate
 ```
+
+### リリース
+
+リリースは、GitHub Actions の2つのワークフローを順に手動で実行します。どちらも入力はバージョンだけで、`v` を付けずに `2.1.0` のように書きます。
+
+1. **`release_create_tag`** — `main` の最新コミットに `v2.1.0` のタグを付けます。公開はまだ行いません。形式が正しいこと、`main` の `pyproject.toml` のバージョンと一致すること、同じタグがまだないことを確かめ、どれかが違えばタグを作らずに止まります。成功すると、次のワークフローへのリンクが実行結果に出ます。
+2. **`release_tag_version`** — そのタグからイメージをビルドして検査し、GHCR に公開して、最後に GitHub の Release を公開します。タグが `main` 上のコミットであること、まだリリースされていないことを先に確かめます。本文は空で作るので、必要ならあとから書きます。
+
+先に、バージョンを上げた変更（`pyproject.toml` と `uv.lock`）が `main` に入っている必要があります。
+
+リポジトリで immutable releases を有効にしてあると、Release を公開した時点でタグが固定されます。動かすことも消すこともできず、Release を消しても同じタグ名は二度と使えません。そのため Release の公開は一番最後に行い、それより前で失敗した実行は同じバージョンでやり直せます。公開したあとで直したいことが見つかったら、バージョンを上げて出し直します。公開した Release を消して同じバージョンで作り直すことはできません（タグ名が使えず、イメージだけが上書きされます）。タグも付けたら取り消せないので、タグを付けた内容そのものに問題があった場合も、次のバージョンで出し直します。
+
+`make docker-build` の前に、一度 `docker login dhi.io` が必要です。ベースイメージの Docker Hardened Images は無料ですが、取得に Docker のアカウントでのログインが要ります。公開イメージを pull して使うだけなら不要です。

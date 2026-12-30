@@ -42,6 +42,7 @@ module "aws_iam" {
   state_parameter   = module.aws_ssm.state
   injected_parameters = [
     module.aws_ssm.openai_api_key,
+    module.aws_ssm.anthropic_api_key,
     module.aws_ssm.config,
     module.aws_ssm.policy,
   ]
@@ -96,9 +97,12 @@ module "aws_ecs" {
   # Injected by ECS with the execution role. config.yml and policy.yml arrive
   # this way too: the image carries neither.
   secret_parameters = {
-    OPENAI_API_KEY  = module.aws_ssm.openai_api_key.arn
-    EPC_CONFIG_YAML = module.aws_ssm.config.arn
-    EPC_POLICY_YAML = module.aws_ssm.policy.arn
+    # Both keys are injected; the one for the backend not in use stays the
+    # placeholder it was created with.
+    OPENAI_API_KEY    = module.aws_ssm.openai_api_key.arn
+    ANTHROPIC_API_KEY = module.aws_ssm.anthropic_api_key.arn
+    EPC_CONFIG_YAML   = module.aws_ssm.config.arn
+    EPC_POLICY_YAML   = module.aws_ssm.policy.arn
   }
 }
 
@@ -140,15 +144,25 @@ output "next_steps" {
   description = "What has to happen out of band before this runs."
   value       = <<-EOT
     1. Build and push the image:
+         docker login dhi.io   # once; the base images need a Docker account to pull
          aws ecr get-login-password | docker login --username AWS --password-stdin ${module.aws_ecr.repository.url}
          docker build --platform linux/arm64 -t ${module.aws_ecr.repository.url}:${local.config["image_tag"]} .
          docker push ${module.aws_ecr.repository.url}:${local.config["image_tag"]}
 
     2. Fill the parameters. Terraform owns them but never their contents —
        a value passed through Terraform ends up in the state file.
+
+       UPGRADING FROM v2.0.x: the first apply of this version writes the
+       placeholder over every one of these that is already filled in. Disable
+       the schedule first, apply, then run all of the commands below again.
+       The earlier state versions hold the old values in plaintext: delete
+       them from the state bucket, and rotate the keys.
          uv run epc login   # with credentials.backend: ssm in your config.yml
          aws ssm put-parameter --overwrite --type SecureString \
            --name ${module.aws_ssm.openai_api_key.name} --value sk-...
+         # or, for llm_backend: anthropic
+         aws ssm put-parameter --overwrite --type SecureString \
+           --name ${module.aws_ssm.anthropic_api_key.name} --value sk-ant-...
          # --tier: without it a put falls back to Standard (4 KB) and a full config is refused.
          aws ssm put-parameter --overwrite --type SecureString --tier Intelligent-Tiering \
            --name ${module.aws_ssm.config.name} --value file://config.yml

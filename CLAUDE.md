@@ -20,9 +20,10 @@ make audit          # pip-audit over the locked dependency set
 
 uv run epc config validate      # parse and print the config; no network
 uv run epc labels               # resolve the configured labels against the mailbox
-uv run epc login                # OAuth, once
+uv run epc login                # OAuth, once; --no-browser on a machine without one
 uv run epc prompt render        # the exact prompt a thread produces
 uv run epc run --dry-run        # plan everything, write nothing
+uv run epc run --every 5m       # do not exit: start a run at that interval
 uv run epc apply log/mutations.jsonl
 uv run epc failures list        # threads skipped for failing repeatedly
 ```
@@ -62,9 +63,10 @@ epc run
  ├ resolve labels          gmail/labels.py    names → IDs, at startup, fails loud
  ├ list threads            gmail/query.py     quoted label exclusions, every run
  │   less known failures   state.py           threads that keep failing on their own
+ │   or mark them failed   actions/planner.py with labels.failed set: label, do not skip
  ├ fetch + parse           gmail/mime.py      ★ recursive MIME walk, charsets, headers
  ├ budget + sanitise       classify/budget.py ★ the only route to a prompt
- ├ classify                classify/*         openai | bedrock | local
+ ├ classify                classify/*         openai | anthropic | bedrock | local
  ├ plan                    actions/planner.py priority + rules → ThreadMutation
  └ dispatch                dispatch/sink.py   DirectSink applies, JsonlSink is dry-run
 ```
@@ -73,6 +75,14 @@ epc run
 
 **`classify/budget.py::build_payload` is the sanitisation gate.** It is the only
 supported route from a parsed thread to a prompt, and it sanitises on the way through.
+That includes what cannot be sent at all: half a surrogate pair, which a header declared
+as `unicode_escape` decodes to, is replaced there. Left in, the prompt could not be
+serialised, and since that failure was no thread's, a handful of such mails halted every
+run in front of everything listed after them. The same string is met twice more outside
+the prompt, and replaced where it is used: the raw subject in the history digest
+(`report.py::subject_digest`), and the model's own `reason`, which JSON can spell half a
+pair into (`classify/base.py::Classification`). Both are handled on the main thread
+after classification, where an exception ends the whole run.
 Anything reading `EmailMessage.body` directly has skipped that; `tests/injection/`
 exists to catch it.
 
@@ -133,9 +143,57 @@ models, so a rejection latches and degrades to `toolChoice: auto`, then to readi
 `parse_classification` is the backstop, which keeps the enum — not the transport — as
 the boundary.
 
+**The Claude API backend caches the system prompt, and only that.** The breakpoint is
+placed explicitly on the system block. Top-level automatic caching marks the *last*
+block, which is the thread: every request would then pay the cache-write premium for an
+entry nothing reads. It works because the rendered system prompt is the same bytes for
+every thread — the nonce is in the user message — and a test holds that. `Usage`
+counts cached tokens inside `input_tokens` and again in `cached_input_tokens`, so totals
+compare across backends. Only `stop_reason: end_turn` is parsed. A `refusal` is a
+`RejectedByProviderError`, since it is about the thread's content. `max_tokens` and
+`schema_enforcement_failed` arrive as HTTP 200 with content that may be cut short, and
+are `UnusableResponseError`. No `temperature` and no `thinking` are sent, because
+current models answer 400 to a sampling parameter and several to any thinking setting
+but adaptive; `llm.reasoning_effort` becomes `output_config.effort`. Unset, the backend
+runs `claude-haiku-5-5` at `medium`. Those defaults are filled in by `LlmSettings`, not
+where the request is built, so `config validate` and the classifier version that failure
+records are kept under both show what is really sent.
+
 **Logging redaction is a backstop, not the policy.** Call sites pass IDs, counts and
 enums. `logging.py::redact` replaces content-bearing keys anyway, so a future mistake
 leaks a truncated line instead of a mailbox.
+
+**The log file is the record that stays, so it also gets what a run prints.** A
+container's own log is deleted with the container, and `docker compose up -d` after any
+change makes a new one. `observability.log_file` sits in the mounted `log/` instead;
+`compose.yaml` sets it. Log records alone would not say what the runs did: they are
+warnings and errors, and a run's result is printed, not logged. So `cli.py::_say` prints
+and hands the same text to `logging.py::copy_to_log_file`, and the error that ends a run
+is copied with a timestamp. That text bypasses the processors on purpose. It is the
+program's own report, and the cap would cut a summary in half. It goes through one
+handler shared with the log records, since two handlers on one file would each rotate
+it. Rotated files are gzipped, and only `LOG_FILE_BACKUPS` of them are kept: a disk
+that fills stops the runs as well as the log. The rotation compresses first and makes
+room afterwards, so one that cannot be done (a full disk) discards nothing and is tried
+again later; the stock handler shifts the older files first, and rotated the history
+away one failed attempt at a time. The live file is emptied in place, not replaced, so a
+one-off run writing to it beside the long-running one keeps writing to the same file.
+The file is never coloured, whatever the console is. An error that ends a run before
+the configuration has loaded would have no log file to go to, and that is the commonest
+reason a service keeps restarting, so for `run` the file named in
+`EPC__OBSERVABILITY__LOG_FILE` is used then (`cli.py::_record_fatal`). A validation
+error is copied as field and message, without the input pydantic quotes beside them: a
+key pasted into the wrong file should not land in a log as well. That is not a promise
+that no value appears. An unknown key is named, and this package's own validators quote
+what they reject (duplicate label names, say). A YAML error is reported as line, column
+and problem for the same reason: given the text, the library quotes the line.
+For any of this to be a line and not a traceback, the failure has to be a `ConfigError`.
+`load_settings` reads the file itself, so a config the process may not read (a mount
+with the wrong owner), one that is not UTF-8 and one that is not a mapping are named
+errors, as a bad `EPC__…` variable is, and a policy of the wrong shape is reported as
+the policy's and not as the configuration's. Not every case is covered. A `policy.yml`
+that cannot be read, a YAML value the parser chokes on (an impossible date), and a log
+file that cannot be written are still tracebacks, which name the file and the reason.
 
 **The history file records a subject digest and a sender domain, never the mail.** It
 outlives the run, gets copied to S3, and ends up in backups. Default is off. The model's
@@ -153,10 +211,52 @@ run's plan, because a dry run never enqueues. `epc apply` does re-read each thre
 labels first, since a plan can wait hours and a person may have labelled a thread in the
 meantime. The Lambda skips that read: its window is seconds, and the read costs quota.
 
+**`epc login --no-browser` pastes a redirect; it is not the device flow.** Google's
+device flow does not grant Gmail scopes, and the copy-a-code (OOB) flow was shut down.
+What is left for a machine without a browser is the loopback redirect with the browser
+somewhere else: the consent URL is printed, the browser lands on
+`http://localhost:8914/?code=…` where nothing listens, and that address is pasted back.
+The whole address is required, because `state` ties it to this attempt. PKCE keeps the
+verifier on the machine that asked, so the code is useless to anything else that sees
+it. This is what lets the credential be issued where it is used, with no file to copy.
+
+**`run --every` is the scheduler, because the image has nothing else to be one.** No
+cron, and no shell to loop in. A scheduler in a second container would need the Docker
+socket, which is root on the host. One process running in turn cannot overlap itself,
+which is what `flock` did under cron. Each run is a whole `epc run`: configuration,
+policy and every client are built again, so an edit takes effect at the next run, and
+nothing is carried from one run to the next but the stop request and, in `logging.py`,
+when a log file's rotation may next be tried. The interval is start
+to start. The loop carries on only after a run that completed (exit 0 or 2). An error
+that ends a run ends the process, and retrying is left to whatever restarts it: in
+`compose.yaml`, `restart: unless-stopped`, which is also what brings the service back
+after a reboot. A loop that swallowed the error would look alive to `docker compose ps`
+while doing nothing. A dry run is refused under `--every`, checked on every run because
+`dry_run` can be switched on in a file that is read afresh: a dry run labels nothing,
+so nothing leaves the search, and the same mail would be classified and paid for at
+every interval, each run replacing the plan file of the last. `on-failure` would stop
+retrying, but Docker does not start such a
+container after a reboot either. One stop request spans the loop, so `SIGTERM` during
+the wait exits at once, and during a run it means what it always meant. Compose passes
+the interval as `EPC_INTERVAL`, read from `.env` by Compose and never by the program.
+A file bind-mounted by itself is mounted by inode, so an editor that replaces the file
+(vim, `sed -i`) leaves the container reading the old one until it is restarted. ECS
+does not use any of this: its schedule starts a task per run.
+
 **A stop request means "stop starting work", not "stop".** ECS sends `SIGTERM` and
 `SIGKILL` thirty seconds later. `shutdown.py` sets a flag; the pipeline stops beginning
 new classifications, lets running ones finish, flushes the sink, and reports
-`interrupted`. Classifications already paid for must not die with the process.
+`interrupted`. Classifications already paid for must not die with the process. So what
+has been decided is written the moment the stop is seen, before the wait for requests
+in flight, and each of those as it comes back: a client's retries, or a `retry-after`
+it honours, can outlast the thirty seconds, and a buffer still unwritten then is lost.
+A write-out that fails then is logged and does not end the wait. A Gmail write that
+fails is counted by the applier and shows in the summary. A send to the queue that
+raises does not: the batch has left the buffer by then, so the summary and the exit code
+say nothing, and the log line is the only trace. Those threads have no label, and come
+round again.
+The wait polls for that reason (`pipeline.py::_STOP_POLL_SECONDS`); nothing else would
+wake it while every worker is inside a request.
 Abandoned threads are counted separately from failures — nothing went wrong — and still
 have no label, so they come round again.
 
@@ -180,14 +280,73 @@ removed label is still a request to re-classify, because removing a label in Gma
 conversation view removes it from every message.
 
 **Failures are remembered only when the thread caused them.** `state.py` records parse
-failures, `RejectedByProviderError` (HTTP 400/413/422, Bedrock `ValidationException`) and
-`UnusableResponseError` (asked twice within the run). Throttling, outages, credentials and
-bugs are never recorded, so no incident can make mail be skipped. A thread is skipped
-after two failed runs, *and only if something else classified successfully since it
-first failed* — a misconfiguration that refuses every request looks thread-specific one
-thread at a time. A record is dropped when the thread's `historyId` moves, when backend,
-model or the prompt fingerprint changes, or after 30 days. Labels are not used for this:
-the user does not want the tool writing bookkeeping into their mailbox.
+failures, `RejectedByProviderError` (HTTP 400/413/422, Bedrock `ValidationException`, a
+Claude API `refusal`) and `UnusableResponseError` (asked twice within the run).
+Throttling, outages, credentials and bugs are never recorded. Neither is a spend limit
+the account's owner set: the Claude API answers that with a 400 too, told apart only by
+how its message starts. A prepaid balance that has run out is matched the same way.
+
+**Two failures earn a wait and one more attempt, not a skip.** A provider fault of a few
+minutes fails the same thread on two runs, and what it returns can look exactly like the
+thread's own doing — a refusal, an answer that will not parse. So after two failed runs
+a thread is *held*: not tried, and not paid for, until an hour after its first failure
+(`state.py::CONFIRM_AFTER`, `RunState.standing`). Then it is tried once more, and only a
+failure in *that* run settles it, so what settles it is the provider as it then is, not
+a record of how things were. Holding instead of retrying is what keeps this to three
+paid attempts on any schedule (six requests where the answers are unusable, since such
+an answer is asked for twice within a run) — for a thread whose record has somewhere to
+be kept. A
+store holds only so many (`StateStore.capacity`): 18 in an SSM parameter, which is 4 KB,
+and 500 in a file or an S3 object. A thread that fails with no room left is new again on
+every run, and paid for on every run, so on SSM more than 18 failing threads at once
+still cost a request each per run until the first ones are settled. A fault that
+outlasts the hour can still be mistaken for the thread's; that is the price of ever
+giving up on a thread at all.
+
+**That third failure needs proof that classification works** (`RunState.proves`) — a
+misconfiguration that refuses every request looks thread-specific one thread at a time.
+Another thread classified in the same run is proof for any failure. A parse failure, a
+refusal and an unusable answer are *conclusive*, something only the thread could have
+caused, so for them a success at any time under the same model and prompt will do as
+well; otherwise one bad thread in a quiet mailbox is paid for on every run. An HTTP
+rejection gets no such allowance, because an account-level fault rejects requests the
+same way: in a quiet mailbox such a thread is retried on every run and never given up
+on. Nothing is settled in a run that halted. A refusal does not count towards the ten
+failures in a row that halt a run, since it is the provider working. Nor does a
+rejection or an unusable answer from a thread on its one more attempt, which is
+expected: those attempts come due together, an hour after whatever failed them, so
+counted, ten of them halted the run, the halted run settled nothing, and the same ten
+were due on every run after it. A timeout or a refused key on that attempt is the
+service failing, and counts like any other. Those failures are counted in the order the
+requests finish (`pipeline.py::_classify_all`); in any other order a success stops
+separating the failures either side of it. A record is dropped
+when the thread's `historyId` moves, when backend, model or the prompt fingerprint
+changes, or 5 days after the thread last failed. The program version is part of that
+fingerprint, so an upgrade retries everything once.
+
+**The failure label is a result, not bookkeeping.** With `labels.failed` set, a thread
+that fails its third attempt is given that label in the same run
+(`pipeline.py::_confirm_failures`, `planner.py::plan_failed`, `origin: failed`), through
+the sink, so a dry run plans it and writes nothing. The label goes on the messages the
+thread had when it was fetched for that attempt, so a reply arriving meanwhile is not
+swept in with it. The search excludes the label like a priority label, so the mailbox
+does the remembering and the record is dropped — which is what keeps a flood of
+unclassifiable mail from filling a store that holds few. It is dropped only if the write
+was handed over without error; otherwise the thread is tried and labelled again. Taking
+the label off in Gmail asks for another attempt, the same gesture as for a priority
+label. A reply does too, since it arrives without the label; if the thread then
+classifies, the label comes off. A thread listed although every message carries the
+label is left alone, whatever the query was supposed to exclude. What the user does not
+want is a label on mail that has no result yet: nothing is labelled "pending" or
+"unclassified". A failure mutation has no priority, which is the one place
+`ThreadMutation.priority` is `None`. Unset, the record marks the thread instead and it
+is skipped for as long as the record lasts.
+
+**Labels are read from the raw response, before anything is parsed.** `_hydrate` decides
+"already prioritised" and "already failed" from `labelIds` alone and only then parses.
+Carrying a priority label to a reply needs no content, and must not depend on the
+content being readable: a labelled thread whose newest reply the parser cannot read is
+still a labelled thread, and parsed first it failed on every run without end.
 
 ---
 
@@ -211,12 +370,21 @@ read-only and Fargate adds no tmpfs, so an ephemeral volume is mounted at `/tmp`
 run there writes its plan to `/tmp` and, with `dispatch.log_planned`, to CloudWatch, since
 the file is gone when the task stops.
 
-- **Base images are pinned by digest.** A tag is mutable, and a base that changes under
-  a build is the same hole `uv.lock` closes on the dependency side. The runtime stage
-  still runs `apt-get upgrade`. The official image is rebuilt on its own schedule, and
-  Debian fixes published in between would otherwise ship unpatched; CI's trivy scan
-  fails on exactly those. pip is removed from the runtime image for the same reason:
-  nothing uses it there, and its vendored libraries carry advisories of their own.
+- **The base is a Docker Hardened Image, pinned by digest.** `dhi.io/python`: the `-dev`
+  variant to build in, the plain one to run in. The runtime image has no shell and no
+  package manager, and its Python, OpenSSL included, is built and patched by the
+  publisher. A tag is mutable, and a base that changes under a build is the same hole
+  `uv.lock` closes on the dependency side. The digest is also the only way a fix
+  arrives, since nothing in the image can run an upgrade: both digests are moved with
+  every dependency update, together, because the virtualenv built in one has to find
+  its interpreter in the other. pip stays in the base image's Python and is patched
+  there; the virtualenv the program runs from has none. Pulling a base takes
+  `docker login dhi.io`, with any Docker account. A build needs that. Pulling the
+  published image from GHCR does not.
+- **What would need a shell is made in the builder.** The runtime stage has no
+  `useradd`, `mkdir` or `chown`. The `epc` account is appended to a copy of the runtime
+  image's own `/etc/passwd` and `/etc/group`, the mount points are created, and both
+  are copied across. `/tmp` is the base image's own, already 1777.
 - **uv is installed from PyPI, not copied from `ghcr.io/astral-sh/uv`.** One registry,
   one credential path. uv never reaches the runtime layer anyway, and what actually
   ships is pinned by `uv.lock`'s per-package hashes.
@@ -224,14 +392,77 @@ the file is gone when the task stops.
   a `/build/src` that only exists in the builder — the image builds and then fails to
   import.
 - **`secrets/` is mounted read-only.** A consequence of storing only the durable
-  credential fields: a token refresh needs no write, and `epc login` runs on the host.
-  Storing the access token would change that.
+  credential fields: a token refresh needs no write. `epc login` runs on the host, or in
+  a one-off `docker run` that mounts `secrets/` writable. Storing the access token would
+  change that.
 - The root filesystem is read-only, `/tmp` is tmpfs, and the process runs as UID 10001
   so a bind-mounted `log/` has predictable ownership.
 
-`.github/workflows/docker.yml` checks these rather than assuming them: non-root, no
-build toolchain in the runtime layer, and — because `.dockerignore` is the last thing
-between a secret and a pushed layer — that no personal file was copied in.
+`.github/actions/check_image` checks these rather than assuming them: non-root, a
+writable `/tmp`, no shell, package manager or build toolchain in the runtime layer, no
+personal file under `/app`, and no prompt but the two generic templates. The last two
+catch the Dockerfile being loosened to a `COPY .`; they do not test `.dockerignore`,
+since a checkout holds none of the files it is there to keep out. The image has no shell to ask, so its files are listed
+from outside with `docker export`. Those checks pass when a pattern is absent, so a file
+known to be there is looked for first: an empty listing would pass them all, which is
+what running `sh` in an image without one amounted to. It is a composite action, so
+`ci.yml` runs it on every pull request, as the `container` job, and the release runs
+the same steps on the tree it publishes. The rulesets on `develop` and `main` name the
+required checks, so a job renamed here has to be renamed there in the same breath, or
+no pull request can be merged.
+
+**A release is two workflows, each started by hand, and only the second publishes.**
+The shape is Gitea's. `release_create_tag.yml` puts `v2.1.0` on the head of `main`.
+`release_tag_version.yml` checks that tag out, builds, checks, pushes the image to GHCR
+and publishes a GitHub release. Both take the version without the `v`. A push to `main`
+publishes nothing. Gitea starts the second from the tag push, with a personal token,
+because a tag pushed with the workflow's own token starts no workflow. Here it is
+started by hand, so no such token exists.
+
+**Everything that could make a tag wrong is refused before the tag exists.** The
+repository is meant to have immutable releases switched on (a repository setting, not
+something a workflow can do). Publishing a release then locks its tag: it cannot be
+moved or deleted, and its name cannot be used again even after the release is deleted.
+So the first workflow refuses a version that is not three plain numbers, one that
+`pyproject.toml` on `main` does not declare, and a tag that already exists. The second
+refuses a tag that is not on `main` and one already released. It publishes the release
+last, after the image is pushed, so a run that fails before that can be started again
+with the same version; a draft left by one that failed while publishing is deleted and
+remade. Two things cannot be retried. A tag, once pushed, stays: a ruleset on `v*`
+forbids moving or deleting it, so if the tagged tree itself is what fails (the
+Dockerfile, or the image checks, which are read from the tag), that version number is
+spent and the fix is released as the next one. And a published release is never deleted
+to be made again: its name cannot be reused, GitHub refuses it only when the new release
+is published, and by then the image has been pushed over the old `2.1.0`. Gitea guards
+against neither; releases are run by a maintainer, here as there.
+
+**The release is what fixes the image, because the registry does not.** GHCR lets any
+tag be pushed over. The image's digest is written to `image-digest.txt` and attached to
+the release while it is still a draft: an asset of a published immutable release cannot
+be changed, and notes can. The notes are created empty and written by hand. The
+image gets `2.1.0`, and `2.1`, `2` and `latest` only when this version is the highest
+they could mean, so a fix to an older line does not take them back. Highest among the
+published releases, not among Git tags: a tag whose release was never finished would
+otherwise hold `latest` for a version nobody can pull. Gitea moves the major tag on
+every release. Git gets `v2.1.0` only; no tag in Git ever moves.
+
+**The release workflow is `main`'s, and what it builds is the tag's.** The version is
+typed, not picked from the "Run workflow" menu: a tag picked there runs the workflow
+file as it was at that tag, so a fix to the workflow would never reach an older tag.
+The image checks are the exception. A local action is read from the checkout, so they
+run as they were at the tag. The image's `revision` label is set by hand for the same
+reason: the action that writes labels would record the commit the workflow was started
+on. The checks run on a build of their own, for one architecture: what is pushed is
+built again for amd64 and arm64, and the arm64 image is never run. No layer cache:
+what the image is made of is pinned, the base images by digest and the packages by
+`uv.lock`, so there is nothing for one to keep fresh. What builds it is not all pinned:
+BuildKit, the Dockerfile frontend (`# syntax=`) and the build backend come as they are.
+`packages: write` and `contents: write` are granted to the publishing job alone. The one
+long-lived credential is the Docker token that pulls the base images (`DHI_USERNAME`,
+`DHI_TOKEN`): read-only, public repositories. A pull request from a fork is not given
+it, and its `container` job fails. `compose.yaml` takes the image from `EPC_IMAGE` and falls back
+to the locally built `epc:local`. Nothing in AWS pulls from GHCR: Lambda can only run an
+image from ECR, so that path still pushes its own.
 
 ## Conventions
 
@@ -245,12 +476,15 @@ or contributor will read. Code comments are Japanese where the surrounding code 
 
 **Branches.** `main` is released state, `develop` integrates, features branch from
 `develop`. Two GitHub Actions workflows auto-close PRs that violate this. Never commit
-to `main` (a pre-commit hook enforces it).
+to `main` (a pre-commit hook enforces it). A release is a tag on `main`, made and
+published by `release_create_tag.yml` and `release_tag_version.yml`; the version bump has
+to be in `main` first.
 
 **The remote is public.** `.gitignore` denies by default where it matters: `prompts/*`
 is excluded and the two generic templates are allow-listed by name, so a new file there
 stays out until someone lists it. `config.yml`, `.env`, `policy.yml`, `secrets/**`,
-`log/**` and `.state/` are excluded. gitleaks runs in pre-commit and CI. Test fixtures
+`log/**` and `.state/` are excluded. gitleaks runs in pre-commit only: nothing on GitHub's side runs it,
+so a clone without the hooks installed is unguarded. Test fixtures
 are **generated**, never captured — `tests/fixtures/gmail.py` builds Gmail JSON from
 synthetic MIME, which is also why hostile shapes are cheap to author.
 
@@ -275,9 +509,19 @@ Terraform laid out like `KO1231/Delibird-priv`: `environments/<env>/` wires
 `modules/aws_*` together. `dev/` and `prod/` stay git-ignored; only `sample/` is committed.
 
 - **Secrets never pass through Terraform state.** Parameters are created holding a
-  placeholder with `lifecycle { ignore_changes = [value] }` and filled out of band
-  (`terraform output next_steps`). A value passed through a variable ends up in plaintext
-  in the state file and in every plan.
+  placeholder and filled out of band (`terraform output next_steps`). The placeholder is
+  written through the write-only `value_wo`, and that is what makes the claim true. With
+  the ordinary `value` it was not: every refresh reads the parameter back, decrypted,
+  into state, and `ignore_changes = [value]` only hides the difference from the plan.
+  `value_wo_version` stays at 1. Raising it rewrites the placeholder, so the value has
+  to be filled in again. Changing any other argument of those resources without raising
+  it makes the apply fail: an update re-sends the value, and there is none to send. So
+  such a change raises the version too, and is followed by a refill. Moving an existing
+  parameter from `value` to `value_wo` is the same: **the apply that introduces this
+  overwrites every filled-in secret with its placeholder.** The policy placeholder is
+  `{}`, which is valid, so a forgotten refill there runs without personal rules and says
+  nothing. A value passed through a variable still ends up in plaintext in the state
+  file and in every plan.
 - **SQS dispatch** is FIFO with `MessageGroupId = thread_id`. The per-thread ordering is
   what matters. The five-minute dedup window is a cost optimisation, not a correctness
   mechanism: re-applying a label is a no-op. The apply Lambda reports partial batch

@@ -1,13 +1,18 @@
 {
   "permissions": {
     "deny": [
-      "Read(/environments/*/config.yml)",
+      "Read(/environments/prod/config.yml)",
+      "Read(/environments/dev/config.yml)",
       "Read(/.env)",
       "Read(/**/*.env)"
     ],
     "ask": [
       "Read(/.env.*)",
-      "Read(/**/.env.*)"
+      "Read(/**/.env.*)",
+      "Read(/environments/*/config.yml)"
+    ],
+    "allow": [
+      "Read(/environments/sample/config.yml)"
     ]
   }
 }

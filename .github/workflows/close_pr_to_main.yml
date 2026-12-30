@@ -22,7 +22,8 @@ jobs:
       !startsWith(github.head_ref, 'hotfix/')
     steps:
       - name: Close PR
-        uses: actions/github-script@v7
+        # Pinned by commit SHA; a mutable tag is itself a supply-chain hole.
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const commentParams = {

@@ -16,6 +16,18 @@ labels:
   p1: "#/P1"
   p2: "#/P2"
   p3: "#/P3"
+  # Optional. The label for a thread that could not be classified because of
+  # what it contains — content a provider refuses, a message that cannot be
+  # read. It is a result like the three above, not a marker for mail still
+  # waiting: nothing gets it until it has failed three times (see `state`
+  # below). A thread carrying it is left out of the search until you take the
+  # label off in Gmail, which asks for another attempt. A reply arriving in the
+  # thread does the same. Without it, such threads are skipped for a few days by
+  # the run state alone, and nothing in the mailbox shows which they are.
+  # Keep the name to plain characters, as here: whether Gmail's search can
+  # exclude a label whose name has spaces or non-ASCII characters is unverified.
+  # failed: "#/Failed"
+
   # Labels that do not exist yet are an error at startup, never created mid-run:
   # a dry run writes nothing, and that includes labels. `epc labels --create`
   # creates them once.
@@ -42,17 +54,29 @@ credentials:
   # parameter_name: /epc/prod/gmail-credentials
 
 llm:
-  backend: openai # openai | bedrock | local
+  backend: openai # openai | anthropic | bedrock | local
   model: gpt-5.4-mini
 
-  # OpenAI-compatible backends only. Classification is a short, well-specified
-  # judgement, so the low end is usually right — and on a reasoning model the
-  # thinking is billed as output tokens.
+  # Ignored by bedrock. Classification is a short, well-specified judgement, so
+  # the low end is usually right — and on a reasoning model the thinking is
+  # billed as output tokens. The anthropic backend's scale starts at `low`.
   reasoning_effort: low # none | minimal | low | medium | high | xhigh | max
+  # OpenAI-compatible backends only.
   verbosity: low # low | medium | high
   # Reasoning tokens count against this too, so it is not simply "how long is
   # the answer".
   max_output_tokens: 2048
+
+  # backend: anthropic — the Claude API, with ANTHROPIC_API_KEY in the
+  # environment. `model` and `reasoning_effort` may both be left out: the
+  # defaults are claude-haiku-5-5 at medium. A larger model (claude-sonnet-5-6,
+  # claude-opus-5-6) costs twenty to forty times as much per token, so try it
+  # on a `--limit`ed run first. The model has to be one that accepts an effort
+  # setting, which everything current does.
+  # The system prompt is cached and billed at a fraction of the input rate once
+  # the first response of a run has started, on models whose minimum cacheable
+  # length the prompt reaches (all current ones).
+  # model: claude-haiku-5-5
 
   # backend: local — an OpenAI-compatible server (LM Studio, llama.cpp, vLLM).
   # Nothing leaves the machine. Not hardcoded to localhost, so the same image
@@ -88,7 +112,7 @@ actions:
   allow_destructive: false
 
 dispatch:
-  sink: direct # direct | jsonl
+  sink: direct # direct | jsonl | sqs
   jsonl_path: log/mutations.jsonl
   # Also log each planned change (IDs, priority, labels; never content). For
   # containers, where the plan file does not outlive the run.
@@ -108,6 +132,9 @@ observability:
   log_level: INFO
   # JSON when something is going to parse the output; readable text otherwise.
   log_json: false
+  # A file that also gets every warning and error, and a copy of what each run
+  # printed. Rotated at 5 MB; rotated files are gzipped and 20 are kept.
+  # compose.yaml sets this to log/epc.log by itself.
   # log_file: log/epc.log
 
   # Where to record what was decided — thread ID, a digest of the subject, the
@@ -121,10 +148,14 @@ observability:
 
 # Where run state is kept: the threads that keep failing for reasons of their
 # own (content a provider refuses, say), so they stop being retried every run.
-# A thread is only skipped after failing twice with other mail classifying
-# fine in between, and comes back when it changes, when the model or prompt
-# changes, or after 30 days. `epc failures list` shows them. Holds thread IDs,
-# never content, and no secret.
+# After failing on two runs a thread is left alone, unpaid for, until an hour
+# after its first failure, and then tried once more — so that a provider fault
+# of a few minutes is not mistaken for the thread's own doing. If that attempt
+# fails too, and something shows that classification itself works, it is
+# skipped. It comes back when it changes, when the model or prompt changes, or
+# 5 days after it last failed. With `labels.failed` set, it is given that label
+# instead of being skipped, and its record here is dropped.
+# `epc failures list` shows them. Holds thread IDs, never content, and no secret.
 state:
   backend: local # local | ssm | s3
   file: .state/run.json
@@ -132,8 +163,3 @@ state:
 # Top level, and not inside a section, because it overrides one: whatever
 # `dispatch` is set to, this says nothing is written to Gmail.
 dry_run: false
-
-# `actions` and `dispatch` arrive with the action planner and the mutation
-# sinks. They are deliberately absent rather than stubbed: a config schema is
-# the expensive thing to change afterwards, so it is written once its consumer
-# exists.

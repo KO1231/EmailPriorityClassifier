@@ -29,18 +29,29 @@ schedule:
 # moves under a scheduled task is a deploy nobody performed.
 image_tag: latest
 
-# Non-secret application settings, as EPC__-prefixed overrides. Anything absent
-# falls back to the config.yml baked into... nothing — so set what matters here.
+# Non-secret application settings, passed to the task as EPC__-prefixed
+# variables. Each one overrides the same key of the config.yml delivered through
+# the `config` parameter; everything else comes from that file.
 app:
+  # openai | anthropic | bedrock. The API key for openai and for anthropic each
+  # has its own parameter (`terraform output next_steps`); fill the one in use.
   llm_backend: openai
+  # Has to belong to the backend above: changing one without the other sends
+  # every request to a model that provider does not have.
+  #   openai:    gpt-5.4-mini
+  #   anthropic: claude-haiku-5-5
+  #   bedrock:   a model ID or inference profile, listed in bedrock_model_arns too
   llm_model: gpt-5.4-mini
   max_threads: "500"
-  extra_query: "newer_than:14d -in:chats"
+  # Appended to gmail.query. No time limit such as `newer_than:14d`: every run
+  # already leaves out labelled threads, and a time limit stops older mail being
+  # classified again when its label is removed. max_threads is what bounds a run.
+  extra_query: "-in:chats"
   # Start in dry run on a new environment, and turn it off once a run has been
   # read. Actions here are visible and tedious to undo by hand.
   dry_run: "true"
 
-# Bedrock model ARNs the task may invoke. Empty when using the OpenAI backend —
+# Bedrock model ARNs the task may invoke. Empty unless the backend is bedrock —
 # an unused permission is still a permission.
 bedrock_model_arns: []
 

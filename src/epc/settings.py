@@ -24,12 +24,13 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_settings import (
     BaseSettings,
     InitSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
+    SettingsError,
     YamlConfigSettingsSource,
 )
 
@@ -49,11 +50,19 @@ CONFIG_ENV = "EPC_CONFIG_YAML"
 
 StateBackend = Literal["local", "ssm", "s3"]
 CredentialsBackend = Literal["local", "ssm", "secrets_manager", "service_account"]
-LlmBackend = Literal["openai", "bedrock", "local"]
+LlmBackend = Literal["openai", "anthropic", "bedrock", "local"]
 SinkKind = Literal["direct", "jsonl", "sqs"]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 Verbosity = Literal["low", "medium", "high"]
 InjectionResponse = Literal["ignore", "flag", "downgrade_and_flag"]
+
+# What the anthropic backend runs with when the config names neither. The small
+# model, because this is a short judgement made a thousand times a run and the
+# larger ones cost tens of times more per token. `medium` is that model's own
+# default, stated so it does not move if a larger model is configured later:
+# some of those default higher.
+ANTHROPIC_DEFAULT_MODEL = "claude-haiku-5-5"
+ANTHROPIC_DEFAULT_EFFORT = "medium"
 
 
 class _Section(BaseModel):
@@ -70,11 +79,21 @@ class LabelSettings(_Section):
     p2: str
     p3: str
 
+    # Optional: the label for a thread that could not be classified because of
+    # what it contains. It records a result — "this one failed" — and is not a
+    # marker for mail still waiting its turn. A thread carrying it is left out
+    # of the search, the same way a prioritised thread is, until someone takes
+    # the label off in Gmail. Unset, such threads are skipped for a few days by
+    # the run state alone, and nothing in the mailbox shows it.
+    failed: str | None = None
+
     @model_validator(mode="after")
     def _names_must_be_distinct(self) -> Self:
         names = [self.p1, self.p2, self.p3]
         if len(set(names)) != len(names):
             raise ValueError(f"the three priority labels must be distinct, got {names}")
+        if self.failed is not None and (not self.failed.strip() or self.failed in names):
+            raise ValueError(f"labels.failed must be a label of its own, not empty and not one of {names}")
         return self
 
     @property
@@ -110,7 +129,8 @@ class LlmSettings(_Section):
 
     # Required to classify, but not to validate a config or resolve labels, so
     # it is checked when the classifier is built rather than here. That is still
-    # startup — just the startup of the command that needs it.
+    # startup — just the startup of the command that needs it. The anthropic
+    # backend alone has a default; see `ANTHROPIC_DEFAULT_MODEL`.
     model: str | None = None
 
     # backend: local — where the OpenAI-compatible server is listening. Not a
@@ -121,10 +141,12 @@ class LlmSettings(_Section):
     # backend: bedrock — falls back to the usual AWS region resolution.
     region: str | None = None
 
-    # OpenAI-compatible backends only; ignored elsewhere. Classification is a
-    # short, well-specified judgement, so the low end is usually right — and on
-    # a reasoning model the thinking is billed as output.
+    # Ignored by bedrock. Classification is a short, well-specified judgement,
+    # so the low end is usually right — and on a reasoning model the thinking is
+    # billed as output. The Claude API's scale starts at `low`, and that
+    # backend sends `medium` when this is unset.
     reasoning_effort: ReasoningEffort | None = None
+    # OpenAI-compatible backends only; ignored elsewhere.
     verbosity: Verbosity | None = None
 
     # Reasoning tokens count against this too, so it is not simply "how long is
@@ -136,10 +158,35 @@ class LlmSettings(_Section):
     requests_per_min: int = Field(default=120, gt=0)
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _anthropic_has_defaults(cls, data: Any) -> Any:
+        """Filled in here, not where the request is built, so that everything
+        reading the settings — `config validate`, the version failure records
+        are kept under — sees what will actually be sent."""
+        if isinstance(data, dict) and data.get("backend") == "anthropic":
+            data = dict(data)
+            if data.get("model") is None:
+                data["model"] = ANTHROPIC_DEFAULT_MODEL
+            if data.get("reasoning_effort") is None:
+                data["reasoning_effort"] = ANTHROPIC_DEFAULT_EFFORT
+        return data
+
     @model_validator(mode="after")
     def _local_backend_needs_a_base_url(self) -> Self:
         if self.backend == "local" and not self.base_url:
             raise ValueError("llm.base_url is required when llm.backend is 'local'")
+        return self
+
+    @model_validator(mode="after")
+    def _anthropic_effort_starts_at_low(self) -> Self:
+        # Refused here rather than sent: the API would answer 400 to every
+        # thread, which is 1500 requests to learn what one line can say.
+        if self.backend == "anthropic" and self.reasoning_effort in ("none", "minimal"):
+            raise ValueError(
+                f"llm.reasoning_effort {self.reasoning_effort!r} does not exist on the anthropic backend; "
+                f"use low, medium, high, xhigh or max, or leave it unset for {ANTHROPIC_DEFAULT_EFFORT}"
+            )
         return self
 
 
@@ -357,12 +404,29 @@ def load_settings(
     takes it from the class, and mutating that on the shared class would leak
     between calls and between tests.
     """
-    if config_text is not None:
-        data = parse_yaml_mapping(config_text, source=CONFIG_ENV)
+    source = CONFIG_ENV
+    if config_text is None and config_path is not None:
+        # Read here, and not left to the settings library: everything that can
+        # be wrong with the file then comes out as an error that names it. Left
+        # alone, a file the process may not read, one that is not text, or one
+        # that is a list was a traceback, which is all a restarting service
+        # would have to say about a mount with the wrong owner.
+        try:
+            config_text = config_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ConfigError(f"{config_path} is not UTF-8 text") from exc
+        except OSError as exc:
+            raise ConfigError(f"{config_path} cannot be read: {exc.strerror or type(exc).__name__}") from exc
+        source = str(config_path)
 
-        class _TextScopedSettings(Settings):
-            # No file is read, so none is named; otherwise pydantic-settings
-            # warns that the class-level `yaml_file` went unused.
+    try:
+        if config_text is None:
+            return Settings(**overrides)
+        data = parse_yaml_mapping(config_text, source=source)
+
+        class _ScopedSettings(Settings):
+            # No file is read by the library, so none is named; otherwise
+            # pydantic-settings warns that the class-level `yaml_file` went unused.
             model_config = SettingsConfigDict(yaml_file=None)
 
             @classmethod
@@ -376,15 +440,35 @@ def load_settings(
             ) -> tuple[PydanticBaseSettingsSource, ...]:
                 return (init_settings, env_settings, InitSettingsSource(settings_cls, init_kwargs=data))
 
-        return _TextScopedSettings(**overrides)
+        return _ScopedSettings(**overrides)
+    except SettingsError as exc:
+        # An `EPC__…` variable holding something that is not the JSON a
+        # structured setting needs. The library names the field, not the value.
+        raise ConfigError(f"an environment variable could not be read as a setting: {exc}") from exc
 
-    if config_path is None:
-        return Settings(**overrides)
 
-    class _FileScopedSettings(Settings):
-        model_config = SettingsConfigDict(**{**Settings.model_config, "yaml_file": config_path})
+def validation_problems(exc: ValidationError) -> str:
+    """Which settings are wrong and how, without the input pydantic quotes.
 
-    return _FileScopedSettings(**overrides)
+    A key pasted into the wrong file should not be copied into an error that
+    ends up in a log. The message itself is kept, so an unknown key is still
+    named, and a validator of this package that quotes what it rejects still
+    does.
+    """
+    return "; ".join(f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors())
+
+
+def _yaml_problem(exc: yaml.YAMLError) -> str:
+    """Where and what, without the text around it.
+
+    PyYAML quotes the offending line when it has the text, and that line is
+    someone's configuration or personal policy.
+    """
+    problem = getattr(exc, "problem", None) or type(exc).__name__
+    mark = getattr(exc, "problem_mark", None)
+    if mark is None:
+        return str(problem)
+    return f"line {mark.line + 1}, column {mark.column + 1}: {problem}"
 
 
 def parse_yaml_mapping(text: str, *, source: str) -> dict[str, Any]:
@@ -392,9 +476,9 @@ def parse_yaml_mapping(text: str, *, source: str) -> dict[str, Any]:
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ConfigError(f"{source} is not valid YAML: {exc}") from exc
+        raise ConfigError(f"{source} is not valid YAML: {_yaml_problem(exc)}") from exc
     if data is None:
         return {}
-    if not isinstance(data, dict):
-        raise ConfigError(f"{source} must be a mapping")
+    if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
+        raise ConfigError(f"{source} must be a mapping of names to values")
     return data

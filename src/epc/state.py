@@ -17,12 +17,22 @@ A record is deliberately hard to earn and easy to lose:
 * Only failures caused by the thread itself are recorded. Timeouts, throttling,
   outages, credential problems and bugs are not, so no outage can ever cause
   mail to be skipped.
-* A thread is skipped only after failing on two runs *and* after some other
-  thread has been classified successfully since it first failed. Without the
-  second condition, a fault that rejects every request with the same error
-  would look thread-specific one thread at a time.
+* Two failed runs do not settle it. They earn the thread a wait — it is left
+  alone, and not paid for, until an hour after its first failure — and then one
+  more attempt. A fault at the provider that lasts a few minutes can fail the
+  same thread twice; it has to last an hour and be there for the third attempt
+  to be mistaken for the thread's own doing.
+* That third failure counts only with proof that classification works at all.
+  Without it, a fault that rejects every request with the same error would look
+  thread-specific one thread at a time. How much proof depends on the failure:
+  see `FailureRecord.conclusive`.
 * The record is dropped — and the thread tried again — as soon as the thread
-  changes in Gmail, the model or the prompt changes, or thirty days pass.
+  changes in Gmail, the model or the prompt changes, or five days pass since it
+  last failed.
+
+With a failure label configured the record is only a counter. A thread that
+fails its third attempt is given the label, the search leaves it out from then
+on, and its record is dropped. See `Pipeline._confirm_failures`.
 
 The store is a protocol because where this lives differs by deployment: a file
 locally, a parameter or an object in the cloud. It holds thread IDs and no
@@ -30,31 +40,57 @@ content, so it needs no special handling — just somewhere durable.
 """
 
 import json
+from collections.abc import Set
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
 # Two, not one: a single refusal can be a fluke of sampling or of the provider.
+# After this many failed runs a thread is held, then tried once more.
 SKIP_AFTER_ATTEMPTS = 2
 
-# Long enough that a thread is not retried every few days, short enough that a
-# provider relaxing a policy is eventually noticed without anyone asking.
-FORGET_AFTER = timedelta(days=30)
+# How long after its first failure a thread gets that one more attempt. Long
+# enough to outlast an incident at the provider, so that two failures a minute
+# apart are not followed by a third a minute later; and in the meantime the
+# thread costs nothing.
+CONFIRM_AFTER = timedelta(hours=1)
 
+Standing = Literal["try", "hold", "confirm", "skip"]
+
+# Short, because being skipped is invisible: nothing in the mailbox says a
+# thread was left alone, so the record should not outlive the reason for it by
+# much. Counted from the last failure, not the first: counted from the first, a
+# tool run every few days would forget each thread before its third attempt.
+FORGET_AFTER = timedelta(days=5)
+
+# How many records a store holds. A thread that fails with no room left for its
+# record is new again on every run, and is paid for on every run, so the limit
+# is as high as the place the records are kept allows.
+#
 # SSM Parameter Store's Standard tier holds 4 KB. `tests/unit/test_state.py`
-# checks that this many worst-case records fit with room to spare. Past the
-# limit, records that have not yet earned a skip go first, oldest first. A
-# forgotten record costs a retry, never a skipped thread — but forgetting an
-# earned skip first would let every new failure push one out, and the thread
-# pushed out would fail, be recorded, and push out the next, on every run.
-MAX_RECORDED_FAILURES = 24
+# checks that this many worst-case records fit with room to spare. A file or an
+# S3 object has no such ceiling, and gets the roomy limit: the number only has
+# to be more failing threads than a mailbox holds at once.
+#
+# Past the limit, records that have not yet earned a skip go first, oldest
+# first. A forgotten record costs a retry, never a skipped thread — but
+# forgetting an earned skip first would let every new failure push one out, and
+# the thread pushed out would fail, be recorded, and push out the next, on
+# every run.
+MAX_RECORDED_FAILURES = 18
+ROOMY_RECORDED_FAILURES = 500
 
 
 def _now() -> datetime:
     # Seconds are plenty, and a shorter timestamp is more records per kilobyte.
     return datetime.now(UTC).replace(microsecond=0)
+
+
+def current_time() -> datetime:
+    """The time a run stamps its records with, read once per run by the caller."""
+    return _now()
 
 
 class FailureRecord(BaseModel):
@@ -66,6 +102,22 @@ class FailureRecord(BaseModel):
     history_id: str
     attempts: int = 1
     first_failed_at: datetime
+    # Absent in records written before it existed; the first failure stands in.
+    last_failed_at: datetime | None = None
+    # Whether every failure so far could only have been this thread's doing: a
+    # message the parser cannot read, a model that answered with a refusal or
+    # with nothing usable. An HTTP rejection is not conclusive — an account
+    # limit or a provider fault rejects requests the same way, and can start
+    # half way through a run that had been succeeding until then.
+    conclusive: bool = False
+    # The thread failed its one more attempt, with proof that classification
+    # works. From here it is skipped until the record goes. Never set when a
+    # failure label is in use: there the label takes over and the record goes.
+    confirmed: bool = False
+
+    @property
+    def last_failure(self) -> datetime:
+        return self.last_failed_at or self.first_failed_at
 
 
 class RunState(BaseModel):
@@ -92,51 +144,110 @@ class RunState(BaseModel):
                 "failures": {
                     thread_id: record
                     for thread_id, record in self.failures.items()
-                    if now - record.first_failed_at < FORGET_AFTER
+                    if now - record.last_failure < FORGET_AFTER
                 },
             }
         )
 
+    def standing(self, thread_id: str, history_id: str, now: datetime | None = None) -> Standing:
+        """What to do with this thread, as it is now.
+
+        * `try` — nothing against it, or not enough yet.
+        * `hold` — it has failed on two runs. Leave it, unpaid for, until an
+          hour after the first.
+        * `confirm` — the hour is up: try it once more. Whether a failure then
+          settles it is the caller's to decide, with `proves`.
+        * `skip` — it failed that attempt too. Leave it alone.
+        """
+        record = self.failures.get(thread_id)
+        if record is None or record.history_id != history_id:
+            return "try"
+        if record.confirmed:
+            return "skip"
+        if record.attempts < SKIP_AFTER_ATTEMPTS:
+            return "try"
+        if (now or _now()) - record.first_failed_at < CONFIRM_AFTER:
+            return "hold"
+        return "confirm"
+
     def should_skip(self, thread_id: str, history_id: str) -> bool:
         """Whether this thread, as it is now, has earned being left alone."""
+        return self.standing(thread_id, history_id) == "skip"
+
+    def proves(self, thread_id: str, *, conclusive: bool, succeeded_this_run: bool) -> bool:
+        """Whether a failed third attempt may be held against the thread.
+
+        Something has to show that classification works, or a fault in the
+        configuration would be read as a mailbox full of bad threads.
+
+        Another thread classified in the same run always shows it. For a
+        conclusive failure — one only the thread could have caused — a success
+        at any time under this model and prompt is enough as well; otherwise one
+        unreadable thread in a quiet mailbox would be retried, and paid for, on
+        every run. An HTTP rejection gets no such allowance: an account-level
+        fault rejects requests the same way, so nothing older than this run
+        says it has passed.
+        """
+        if succeeded_this_run:
+            return True
         record = self.failures.get(thread_id)
-        return (
-            record is not None
-            and record.history_id == history_id
-            and record.attempts >= SKIP_AFTER_ATTEMPTS
-            and self.last_success_at is not None
-            # At or after: a success in the same run as the first failure counts.
-            and self.last_success_at >= record.first_failed_at
-        )
+        return conclusive and record is not None and record.conclusive and self.last_success_at is not None
 
     def after_run(
         self,
         *,
         failed: dict[str, str],
         succeeded: set[str],
+        conclusive: Set[str] = frozenset(),
+        confirmed: Set[str] = frozenset(),
+        settled: Set[str] = frozenset(),
         now: datetime | None = None,
+        limit: int = MAX_RECORDED_FAILURES,
     ) -> RunState:
         """Fold one run's outcome in.
 
         `failed` maps thread ID to the `historyId` it had, for thread-caused
-        failures only; the caller decides what counts.
+        failures only; the caller decides what counts. `conclusive` names those
+        of them that could only have been the thread's own doing. `confirmed`
+        are the ones that failed their one more attempt, with proof: skipped
+        from here on. `settled` are threads whose record has done its work:
+        they were given the failure label, and the mailbox remembers instead.
+        `limit` is how many records the store they go to can hold.
         """
         now = now or _now()
-        failures = {tid: record for tid, record in self.failures.items() if tid not in succeeded}
+        done = succeeded | settled
+        failures = {tid: record for tid, record in self.failures.items() if tid not in done}
         for thread_id, history_id in failed.items():
+            if thread_id in settled:
+                # It failed in this run, and that failure is what got it its
+                # label. Recording it again would start the count over.
+                continue
             previous = failures.get(thread_id)
             if previous is not None and previous.history_id == history_id:
-                failures[thread_id] = previous.model_copy(update={"attempts": previous.attempts + 1})
+                failures[thread_id] = previous.model_copy(
+                    update={
+                        "attempts": previous.attempts + 1,
+                        "last_failed_at": now,
+                        # One inconclusive failure is enough to doubt the rest.
+                        "conclusive": previous.conclusive and thread_id in conclusive,
+                        "confirmed": previous.confirmed or thread_id in confirmed,
+                    }
+                )
             else:
-                failures[thread_id] = FailureRecord(history_id=history_id, first_failed_at=now)
+                failures[thread_id] = FailureRecord(
+                    history_id=history_id,
+                    first_failed_at=now,
+                    last_failed_at=now,
+                    conclusive=thread_id in conclusive,
+                )
 
-        if len(failures) > MAX_RECORDED_FAILURES:
+        if len(failures) > limit:
             ranked = sorted(
                 failures.items(),
-                key=lambda item: (item[1].attempts >= SKIP_AFTER_ATTEMPTS, item[1].first_failed_at),
+                key=lambda item: (item[1].confirmed, item[1].attempts >= SKIP_AFTER_ATTEMPTS, item[1].first_failed_at),
                 reverse=True,
             )
-            failures = dict(ranked[:MAX_RECORDED_FAILURES])
+            failures = dict(ranked[:limit])
 
         return self.model_copy(
             update={
@@ -155,6 +266,9 @@ class RunState(BaseModel):
 
 @runtime_checkable
 class StateStore(Protocol):
+    # How many failure records this store can hold; see MAX_RECORDED_FAILURES.
+    capacity: int
+
     def load(self) -> RunState: ...
 
     def save(self, state: RunState) -> None: ...
@@ -163,8 +277,9 @@ class StateStore(Protocol):
 class LocalFileStateStore:
     """State in a JSON file."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, capacity: int = ROOMY_RECORDED_FAILURES) -> None:
         self._path = path
+        self.capacity = capacity
 
     def load(self) -> RunState:
         """Missing or unreadable state means "no records", never a crash.
@@ -191,6 +306,8 @@ class LocalFileStateStore:
 class NullStateStore:
     """Remember nothing. A thread that always fails is retried on every run."""
 
+    capacity = 0
+
     def load(self) -> RunState:
         return RunState()
 
@@ -213,6 +330,8 @@ class SsmStateStore:
             client = boto3.client("ssm", region_name=region)
         self._client = client
         self._name = name
+        # A Standard-tier parameter is 4 KB, and this is what fits.
+        self.capacity = MAX_RECORDED_FAILURES
 
     def load(self) -> RunState:
         """Missing or unreadable state means "no records", never a crash."""
@@ -244,6 +363,7 @@ class S3StateStore:
         self._client = client
         self._bucket = bucket
         self._key = key
+        self.capacity = ROOMY_RECORDED_FAILURES
 
     def load(self) -> RunState:
         try:

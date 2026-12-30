@@ -50,3 +50,22 @@ def test_the_security_package_stands_alone() -> None:
     check, without dragging the rest of the package in."""
     allowed = {"epc.security", "epc.security.sanitize", "epc.security.detect"}
     assert imports_of("security") <= allowed
+
+
+def test_nothing_runs_a_css_selector() -> None:
+    """`.trivyignore` leaves a soupsieve advisory open because no selector is
+    ever run. Beautiful Soup reaches soupsieve through `select()`,
+    `select_one()` and the `.css` property (`.css.select`, `.css.match`,
+    `.css.closest`, `.css.filter`, `.css.iselect`). The first use of any of
+    them makes that entry untrue, and should fail here."""
+    offenders = []
+    for path in SRC.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in {"select", "select_one", "css"}:
+                offenders.append(f"{path.relative_to(SRC)}:{node.lineno}")
+            elif isinstance(node, ast.Import | ast.ImportFrom):
+                names = [alias.name for alias in node.names] + [getattr(node, "module", None) or ""]
+                if any(name.split(".")[0] == "soupsieve" for name in names):
+                    offenders.append(f"{path.relative_to(SRC)}:{node.lineno}")
+    assert not offenders, f"CSS selectors are used at {offenders}; see .trivyignore"

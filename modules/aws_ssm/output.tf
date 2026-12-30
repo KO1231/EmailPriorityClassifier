@@ -11,6 +11,10 @@ output "openai_api_key" {
   value = { name = aws_ssm_parameter.openai_api_key.name, arn = aws_ssm_parameter.openai_api_key.arn }
 }
 
+output "anthropic_api_key" {
+  value = { name = aws_ssm_parameter.anthropic_api_key.name, arn = aws_ssm_parameter.anthropic_api_key.arn }
+}
+
 output "state" {
   value = { name = aws_ssm_parameter.state.name, arn = aws_ssm_parameter.state.arn }
 }

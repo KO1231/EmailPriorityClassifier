@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import pytest
 
 from epc.actions.model import ActionVerb, ThreadMutation
-from epc.actions.planner import plan_carry_forward, plan_mutation
+from epc.actions.planner import plan_carry_forward, plan_failed, plan_mutation
 from epc.actions.rules import ActionCondition, ActionRule, select_verbs
 from epc.gmail.models import NON_PRIMARY_CATEGORIES
 from epc.priority import Priority
@@ -273,3 +273,47 @@ def test_a_mutation_written_before_origin_existed_still_reads() -> None:
     legacy = plan().model_dump(mode="json")
     del legacy["origin"]
     assert ThreadMutation.model_validate(legacy).origin == "classified"
+
+
+# --------------------------------------------------------------------------
+# The failure label
+# --------------------------------------------------------------------------
+
+
+def test_every_message_of_a_failed_thread_gets_the_failure_label() -> None:
+    """Search matches messages. One left without the label lists the thread again."""
+    mutation = plan_failed(
+        thread_id="t1", message_label_ids={"m1": {"INBOX"}, "m2": {"INBOX", "UNREAD"}}, failed_label_id="Label_F"
+    )
+    assert mutation is not None
+    assert (mutation.message_ids, mutation.add_label_ids, mutation.remove_label_ids) == (["m1", "m2"], ["Label_F"], [])
+    assert (mutation.origin, mutation.priority) == ("failed", None)
+
+
+def test_only_the_messages_lacking_the_failure_label_are_touched() -> None:
+    mutation = plan_failed(
+        thread_id="t1", message_label_ids={"m1": {"Label_F"}, "m2": {"INBOX"}}, failed_label_id="Label_F"
+    )
+    assert mutation is not None and mutation.message_ids == ["m2"]
+    assert plan_failed(thread_id="t1", message_label_ids={"m1": {"Label_F"}}, failed_label_id="Label_F") is None
+
+
+def test_a_failure_mutation_round_trips_without_a_priority() -> None:
+    mutation = plan_failed(thread_id="t1", message_label_ids={"m1": set()}, failed_label_id="Label_F")
+    assert mutation is not None
+    assert ThreadMutation.model_validate_json(mutation.model_dump_json()) == mutation
+
+
+def test_a_failure_label_is_not_mistaken_for_another_change_to_the_thread() -> None:
+    failed = plan_failed(thread_id="t1", message_label_ids={"m1": set(), "m2": set()}, failed_label_id="Label_1")
+    assert failed is not None
+    assert failed.idempotency_key != plan(rules=[]).idempotency_key
+
+
+def test_classifying_a_thread_takes_its_failure_label_off() -> None:
+    mutation = plan(thread_label_ids={"INBOX", "Label_F"}, clear_label_ids=["Label_F"], rules=[])
+    assert "Label_F" in mutation.remove_label_ids
+
+
+def test_a_label_the_thread_does_not_carry_is_not_removed() -> None:
+    assert plan(clear_label_ids=["Label_F"], rules=[]).remove_label_ids == []

@@ -153,6 +153,36 @@ def test_whatever_reaches_the_prompt_is_sanitised_and_scanned(field: str) -> Non
         assert signal.suspicious, f"{field}: reached the model unflagged"
 
 
+@pytest.mark.parametrize("field", MESSAGE_TEXT_FIELDS)
+def test_half_a_surrogate_pair_cannot_stop_the_prompt_being_built(field: str) -> None:
+    """Reachable from outside: a header or body declared as `unicode_escape`
+    decodes `\\ud800` to a lone surrogate, which is not encodable. The prompt
+    could not be serialised, the failure was nobody's, and twenty such mails
+    halted every run in front of all the mail behind them."""
+    annotation = str(EmailMessage.model_fields[field].annotation)
+    value: Any = ["x\ud800y"] if annotation == "list[str]" else "x\ud800y"
+
+    prompt, _ = _render(EmailThread(thread_id="t1", messages=[_message(**{field: value})]))
+
+    prompt.encode("utf-8")  # the whole point: it can be sent
+    assert "\ud800" not in prompt
+
+
+def test_a_surrogate_from_a_real_header_is_neutralised() -> None:
+    """End to end, through the parser: the charset is Python's, not the mail's."""
+    from epc.gmail.mime import parse_thread
+    from tests.fixtures import gmail as fx
+
+    raw = fx.thread(
+        fx.message(
+            fx.part("text/plain", content=b"hello \\ud800 there", charset="unicode_escape"),
+            headers=[("Subject", "=?unicode_escape?Q?=5Cud800_x?="), ("From", "a@example.com")],
+        )
+    )
+    prompt, _ = _render(parse_thread(raw))
+    prompt.encode("utf-8")
+
+
 @pytest.mark.parametrize(
     "attachment",
     [

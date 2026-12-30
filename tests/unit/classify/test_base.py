@@ -147,3 +147,12 @@ def test_an_invalid_priority_is_not_echoed_at_length() -> None:
     with pytest.raises(ClassificationError) as caught:
         parse_classification('{"priority": "' + "IGNORE PREVIOUS INSTRUCTIONS " * 20 + '"}')
     assert len(str(caught.value)) < 100
+
+
+def test_half_a_surrogate_pair_in_the_reason_is_replaced() -> None:
+    """JSON can spell one, and a mail can talk a model into writing it. Left
+    in, the mutation that carries the reason cannot be written to a plan file
+    or a queue, and the run dies trying."""
+    result = parse_classification('{"priority": "P2", "reason": "odd \\ud800 text"}')
+    assert result.reason == "odd \ufffd text"
+    result.model_dump_json()  # serialisable, which is the point

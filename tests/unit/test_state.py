@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from epc.state import (
+    CONFIRM_AFTER,
     FORGET_AFTER,
     MAX_RECORDED_FAILURES,
     SKIP_AFTER_ATTEMPTS,
@@ -20,11 +21,18 @@ def later(**delta: float) -> datetime:
     return T0 + timedelta(**delta)
 
 
+def failed_twice(thread_id: str = "t1", history_id: str = "100") -> RunState:
+    """Two failed runs, a minute apart: enough to be held, not enough to be skipped."""
+    state = RunState().after_run(failed={thread_id: history_id}, succeeded=set(), now=T0)
+    return state.after_run(failed={thread_id: history_id}, succeeded=set(), now=later(minutes=1))
+
+
 def failed_twice_with_a_success(thread_id: str = "t1", history_id: str = "100") -> RunState:
-    """The shape that earns a skip: two failed runs, and the classifier working
-    on something else in between."""
-    state = RunState().after_run(failed={thread_id: history_id}, succeeded={"other"}, now=T0)
-    return state.after_run(failed={thread_id: history_id}, succeeded=set(), now=later(hours=1))
+    """The shape that earns a skip: two failed runs, then — the hour up — a
+    third failure the caller confirmed, in a run where something else worked."""
+    return failed_twice(thread_id, history_id).after_run(
+        failed={thread_id: history_id}, succeeded={"other"}, confirmed={thread_id}, now=later(hours=1)
+    )
 
 
 # --------------------------------------------------------------------------
@@ -81,7 +89,14 @@ def test_the_null_store_remembers_nothing() -> None:
 def test_the_worst_case_fits_an_ssm_standard_parameter() -> None:
     """4 KB. Every record at its longest, and every optional field filled."""
     failures = {
-        f"{n:016x}": FailureRecord(history_id="9" * 20, attempts=999, first_failed_at=later(days=n))
+        f"{n:016x}": FailureRecord(
+            history_id="9" * 20,
+            attempts=999,
+            first_failed_at=later(days=n),
+            last_failed_at=later(days=n, hours=3),
+            conclusive=True,
+            confirmed=True,
+        )
         for n in range(MAX_RECORDED_FAILURES)
     }
     state = RunState(
@@ -118,6 +133,7 @@ def test_failing_after_the_thread_changed_starts_over() -> None:
     state = state.after_run(failed={"t1": "200"}, succeeded=set(), now=later(hours=2))
     assert state.failures["t1"].attempts == 1
     assert state.failures["t1"].history_id == "200"
+    assert not state.failures["t1"].confirmed
 
 
 def test_a_success_clears_the_record() -> None:
@@ -148,8 +164,9 @@ def test_past_the_cap_an_earned_skip_outlives_a_first_failure() -> None:
     pushed out failed again next run and pushed out another, every run, each a
     paid request refused the same way."""
     confirmed = {f"old{n}": "1" for n in range(MAX_RECORDED_FAILURES)}
-    state = RunState().after_run(failed=confirmed, succeeded={"ok"}, now=T0)
-    state = state.after_run(failed=confirmed, succeeded=set(), now=later(hours=1))
+    state = RunState().after_run(failed=confirmed, succeeded=set(), now=T0)
+    state = state.after_run(failed=confirmed, succeeded=set(), now=later(minutes=1))
+    state = state.after_run(failed=confirmed, succeeded={"ok"}, confirmed=set(confirmed), now=later(hours=1))
     assert len(state.skipped()) == MAX_RECORDED_FAILURES
 
     state = state.after_run(failed={"new": "1"}, succeeded=set(), now=later(hours=2))
@@ -157,42 +174,150 @@ def test_past_the_cap_an_earned_skip_outlives_a_first_failure() -> None:
     assert "new" not in state.failures
 
 
+def test_a_settled_thread_leaves_the_record_even_though_it_failed_this_run() -> None:
+    """It gets its failure label in the very run it fails for the third time.
+    Recorded again as a first failure there, it would be counted from one once
+    more — and the record would never empty."""
+    state = failed_twice().after_run(failed={"t1": "100"}, succeeded={"ok"}, settled={"t1"}, now=later(hours=1))
+    assert state.failures == {}
+
+
 # --------------------------------------------------------------------------
-# Skipping
+# What to do with a thread
 # --------------------------------------------------------------------------
 
 
-def test_two_failures_and_a_success_since_earn_a_skip() -> None:
-    assert SKIP_AFTER_ATTEMPTS == 2
-    assert failed_twice_with_a_success().should_skip("t1", "100")
+def test_a_thread_with_nothing_against_it_is_tried() -> None:
+    assert RunState().standing("t1", "100", T0) == "try"
 
 
 def test_one_failure_is_not_enough() -> None:
     state = RunState().after_run(failed={"t1": "100"}, succeeded={"other"}, now=T0)
+    assert state.standing("t1", "100", later(days=1)) == "try"
+
+
+def test_two_failures_earn_a_wait_not_a_skip() -> None:
+    """A fault at the provider that lasts two minutes fails the same thread on
+    two runs. Held, the thread costs nothing in the meantime; skipped, it would
+    be left out after the fault had passed."""
+    assert SKIP_AFTER_ATTEMPTS == 2
+    state = failed_twice()
+    assert state.standing("t1", "100", later(minutes=2)) == "hold"
+    assert state.standing("t1", "100", T0 + CONFIRM_AFTER - timedelta(seconds=1)) == "hold"
     assert not state.should_skip("t1", "100")
 
 
-def test_failures_with_no_success_since_are_never_skipped() -> None:
-    """A fault that refuses every request looks thread-specific one thread at a
-    time. Until something else has worked, nothing is skipped."""
-    state = RunState(last_success_at=later(hours=-1))
-    for hour in range(5):
-        state = state.after_run(failed={"t1": "100", "t2": "100"}, succeeded=set(), now=later(hours=hour))
-    assert not state.should_skip("t1", "100")
-    assert state.skipped() == []
+def test_the_wait_ends_an_hour_after_the_first_failure() -> None:
+    assert failed_twice().standing("t1", "100", T0 + CONFIRM_AFTER) == "confirm"
 
 
-def test_a_success_in_the_same_run_as_the_first_failure_counts() -> None:
-    """Otherwise a mailbox with one poisoned thread and little other mail would
-    retry it — and report a failure — for as long as mail stays that quiet."""
-    state = RunState().after_run(failed={"t1": "100"}, succeeded={"t2"}, now=T0)
-    state = state.after_run(failed={"t1": "100"}, succeeded=set(), now=later(hours=1))
+def test_a_confirmed_failure_is_skipped() -> None:
+    state = failed_twice_with_a_success()
+    assert state.standing("t1", "100", later(hours=2)) == "skip"
     assert state.should_skip("t1", "100")
+    assert state.skipped() == ["t1"]
 
 
-def test_a_changed_thread_is_not_skipped() -> None:
+def test_a_third_failure_nobody_confirmed_is_tried_again() -> None:
+    """Without proof that classification works, a failure settles nothing."""
+    state = failed_twice().after_run(failed={"t1": "100"}, succeeded=set(), now=later(hours=1))
+    assert state.failures["t1"].attempts == 3
+    assert state.standing("t1", "100", later(hours=2)) == "confirm"
+
+
+def test_a_changed_thread_is_tried_whatever_its_record_says() -> None:
     """A reply, a label, being read: any of them is worth another attempt."""
-    assert not failed_twice_with_a_success().should_skip("t1", "101")
+    assert failed_twice_with_a_success().standing("t1", "101", later(hours=2)) == "try"
+    assert failed_twice().standing("t1", "101", later(minutes=2)) == "try"
+
+
+# --------------------------------------------------------------------------
+# What counts as proof
+# --------------------------------------------------------------------------
+
+
+def test_a_success_in_the_same_run_is_proof_for_any_failure() -> None:
+    state = failed_twice()
+    assert state.proves("t1", conclusive=False, succeeded_this_run=True)
+
+
+def test_an_http_rejection_is_not_proven_by_an_old_success() -> None:
+    """An account limit rejects requests exactly as a bad thread is rejected.
+    That it was not in force last week says nothing about today."""
+    state = RunState().after_run(failed={}, succeeded={"long-ago"}, now=later(days=-3))
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), now=T0)
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), now=later(minutes=1))
+    assert not state.proves("t1", conclusive=False, succeeded_this_run=False)
+
+
+def test_a_conclusive_failure_needs_only_that_something_ever_worked() -> None:
+    """Otherwise a mailbox with one poisoned thread and little other mail would
+    retry it — and pay for it, and report a failure — for as long as mail stays
+    that quiet."""
+    state = RunState().after_run(failed={}, succeeded={"long-ago"}, now=later(days=-3))
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), conclusive={"t1"}, now=T0)
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), conclusive={"t1"}, now=later(minutes=1))
+    assert state.proves("t1", conclusive=True, succeeded_this_run=False)
+
+
+def test_even_a_conclusive_failure_waits_for_a_first_success() -> None:
+    """A model or prompt nothing has ever worked under may be what is broken."""
+    state = RunState()
+    for minute in range(2):
+        state = state.after_run(failed={"t1": "100"}, succeeded=set(), conclusive={"t1"}, now=later(minutes=minute))
+    assert not state.proves("t1", conclusive=True, succeeded_this_run=False)
+
+
+def test_past_the_cap_a_confirmed_skip_outlives_a_thread_still_waiting() -> None:
+    """Both have failed at least twice, and the confirmed one is the older.
+    Ranked by age alone it would go first, be tried again, fail, and be paid
+    for on every run."""
+    state = failed_twice_with_a_success("settled")
+    state = state.after_run(failed={"waiting": "1"}, succeeded=set(), now=later(hours=2))
+    state = state.after_run(failed={"waiting": "1"}, succeeded=set(), now=later(hours=2, minutes=1))
+
+    state = state.after_run(failed={"new": "1"}, succeeded=set(), now=later(hours=3), limit=1)
+    assert set(state.failures) == {"settled"}
+
+
+def test_how_many_records_are_kept_is_the_store_s_to_say(tmp_path: Path) -> None:
+    """A thread with no room for its record is new, and paid for, on every
+    run. Only the 4 KB parameter needs the small number."""
+    from epc.state import ROOMY_RECORDED_FAILURES, S3StateStore, SsmStateStore
+
+    assert SsmStateStore("/epc/state", client=object()).capacity == MAX_RECORDED_FAILURES
+    assert S3StateStore("bucket", "key", client=object()).capacity == ROOMY_RECORDED_FAILURES
+    assert LocalFileStateStore(tmp_path / "state.json").capacity == ROOMY_RECORDED_FAILURES
+    assert ROOMY_RECORDED_FAILURES > MAX_RECORDED_FAILURES
+
+    many = {f"t{n}": "1" for n in range(MAX_RECORDED_FAILURES + 30)}
+    kept = RunState().after_run(failed=many, succeeded=set(), now=T0, limit=ROOMY_RECORDED_FAILURES)
+    assert len(kept.failures) == len(many)
+    assert len(RunState().after_run(failed=many, succeeded=set(), now=T0).failures) == MAX_RECORDED_FAILURES
+
+
+def test_an_old_success_does_not_prove_a_record_with_an_inconclusive_failure_in_it() -> None:
+    """The latest failure was the model answering badly, but an earlier one was
+    an HTTP rejection, which an account-level fault produces too. Only a
+    success in the same run says that has passed."""
+    state = RunState().after_run(failed={}, succeeded={"long-ago"}, now=later(days=-3))
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), now=T0)
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), conclusive={"t1"}, now=later(minutes=1))
+
+    assert not state.proves("t1", conclusive=True, succeeded_this_run=False)
+    assert state.proves("t1", conclusive=True, succeeded_this_run=True)
+
+
+def test_one_inconclusive_failure_makes_the_record_inconclusive() -> None:
+    state = RunState().after_run(failed={"t1": "100"}, succeeded={"ok"}, conclusive={"t1"}, now=T0)
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), now=later(minutes=1))
+    assert not state.failures["t1"].conclusive
+    assert not state.proves("t1", conclusive=True, succeeded_this_run=False)
+
+
+# --------------------------------------------------------------------------
+# What a record is valid for
+# --------------------------------------------------------------------------
 
 
 def test_records_from_another_mailbox_do_not_apply() -> None:
@@ -210,6 +335,22 @@ def test_records_are_kept_for_the_same_mailbox_and_classifier() -> None:
     assert state.for_run(mailbox="a@example.com", classifier="c", now=later(hours=2)).should_skip("t1", "100")
 
 
-def test_records_are_forgotten_after_a_while() -> None:
-    state = failed_twice_with_a_success().model_copy(update={"mailbox": "a@example.com", "classifier": "c"})
-    assert state.for_run(mailbox="a@example.com", classifier="c", now=T0 + FORGET_AFTER).failures == {}
+def test_records_are_forgotten_five_days_after_the_last_failure() -> None:
+    """From the last, not the first: a tool run every three days would otherwise
+    forget each thread before its third attempt, and never settle any."""
+    state = RunState(mailbox="a@example.com", classifier="c")
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), now=T0)
+    state = state.after_run(failed={"t1": "100"}, succeeded=set(), now=later(days=3))
+
+    def kept(now: datetime) -> bool:
+        return "t1" in state.for_run(mailbox="a@example.com", classifier="c", now=now).failures
+
+    assert kept(later(days=6))  # six days after the first, three after the last
+    assert not kept(later(days=3) + FORGET_AFTER)
+
+
+def test_a_record_written_before_the_last_failure_was_kept_still_loads() -> None:
+    old = '{"failures": {"t1": {"history_id": "100", "attempts": 2, "first_failed_at": "2026-09-01T12:00:00Z"}}}'
+    state = RunState.model_validate_json(old)
+    assert state.failures["t1"].last_failure == T0
+    assert state.standing("t1", "100", T0 + CONFIRM_AFTER) == "confirm"

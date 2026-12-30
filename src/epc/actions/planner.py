@@ -13,7 +13,7 @@ quietly, and every single time.
 """
 
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 
 from epc.actions.model import (
@@ -70,6 +70,7 @@ def plan_mutation(
     suspicious: bool = False,
     withhold_privileged_when_suspicious: bool = True,
     allow_destructive: bool = False,
+    clear_label_ids: Collection[str] = (),
     confidence: float = 0.0,
     reason: str = "",
     signals: Sequence[str] = (),
@@ -85,10 +86,14 @@ def plan_mutation(
     `security.on_suspected_injection: flag` records without withholding — and
     defaults to withholding, so a caller that forgets to decide gets the safe
     one.
+
+    `clear_label_ids` are labels this result makes untrue — the failure label
+    of a thread that has now been classified. They come off only if present.
     """
     actions = PlannedActions()
     # The priority label is not a rule — it is the point of the tool.
     actions.add.add(priority_label_ids[priority])
+    actions.remove.update(clear_label_ids)
 
     verbs = select_verbs(list(rules), priority=priority, label_ids=thread_label_ids, suspicious=suspicious)
     for verb in verbs:
@@ -163,6 +168,35 @@ def plan_carry_forward(
         priority=priority_by_label[label_id],
         classified_at=now or datetime.now(UTC),
         origin="carried_forward",
+    )
+    mutation.idempotency_key = idempotency_key(mutation)
+    return mutation
+
+
+def plan_failed(
+    *,
+    thread_id: str,
+    message_label_ids: Mapping[str, set[str]],
+    failed_label_id: str,
+    now: datetime | None = None,
+) -> ThreadMutation | None:
+    """Put the failure label on a thread that could not be classified.
+
+    Every message gets it, because Gmail search matches messages: one left
+    without would keep listing the thread. Nothing else is written — no
+    priority was decided, so no rule has anything to act on. Returns None when
+    every message already carries the label.
+    """
+    missing = [message_id for message_id, labels in message_label_ids.items() if failed_label_id not in labels]
+    if not missing:
+        return None
+
+    mutation = ThreadMutation(
+        thread_id=thread_id,
+        message_ids=missing,
+        add_label_ids=[failed_label_id],
+        classified_at=now or datetime.now(UTC),
+        origin="failed",
     )
     mutation.idempotency_key = idempotency_key(mutation)
     return mutation

@@ -1,6 +1,6 @@
 # Vulnerabilities deliberately left open. Each entry says why and when it goes.
-# pip-audit (ci.yml, `make audit`) reads its ignores from this file too, so an
-# ID listed here is open in both scanners and nowhere else.
+# Read by pip-audit (ci.yml, `make audit`). The image scan that gave this file
+# its name is gone; the name stays because both of those callers use it.
 
 # pyasn1 0.6.4: quadratic CPU on crafted BER/DER. Fixed in 0.6.5, published
 # 2026-10-27, still inside the 7-day supply-chain cooldown. Unreachable here: its

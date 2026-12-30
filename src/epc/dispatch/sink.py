@@ -22,6 +22,15 @@ class MutationSink(Protocol):
 
     def emit(self, mutation: ThreadMutation) -> None: ...
 
+    def flush(self) -> None:
+        """Send on whatever is held back, now, and stay open.
+
+        For a stop request: what has been decided is written before the wait
+        for requests still in flight, which can outlast the time a stopping
+        process is given.
+        """
+        ...
+
     def close(self) -> ApplyReport:
         """Flush anything held back, and report what happened."""
         ...
@@ -45,9 +54,9 @@ class DirectSink:
     def emit(self, mutation: ThreadMutation) -> None:
         self._buffer.append(mutation)
         if len(self._buffer) >= self._batch_size:
-            self._flush()
+            self.flush()
 
-    def _flush(self) -> None:
+    def flush(self) -> None:
         if not self._buffer:
             return
         batch, self._buffer = self._buffer, []
@@ -55,7 +64,7 @@ class DirectSink:
         self._report = _merge(self._report, result)
 
     def close(self) -> ApplyReport:
-        self._flush()
+        self.flush()
         return self._report
 
 
@@ -87,11 +96,15 @@ class JsonlSink:
                 "planned",
                 thread_id=mutation.thread_id,
                 origin=mutation.origin,
-                priority=mutation.priority.value,
+                priority=mutation.priority.value if mutation.priority else None,
                 add=mutation.add_label_ids,
                 remove=mutation.remove_label_ids,
                 suspicious=mutation.suspicious,
             )
+
+    def flush(self) -> None:
+        # Every line is flushed as it is written.
+        return None
 
     def close(self) -> ApplyReport:
         self._handle.close()

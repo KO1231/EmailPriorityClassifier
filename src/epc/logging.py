@@ -59,7 +59,17 @@ MAX_VALUE_CHARS = 200
 # Client libraries that log every request at INFO. The lines carry a URL and a
 # status, nothing of the mail, but a scheduled run of 1500 threads would write
 # 1500 of them. Held at WARNING unless DEBUG is asked for.
-QUIET_LIBRARIES = ("httpx", "httpx2", "httpcore", "openai", "googleapiclient", "urllib3", "botocore", "boto3")
+QUIET_LIBRARIES = (
+    "httpx",
+    "httpx2",
+    "httpcore",
+    "openai",
+    "anthropic",
+    "googleapiclient",
+    "urllib3",
+    "botocore",
+    "boto3",
+)
 
 LOG_FILE_BYTES = 5 * 2**20
 LOG_FILE_BACKUPS = 5

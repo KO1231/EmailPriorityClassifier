@@ -104,7 +104,14 @@ POLICY_ENV = "EPC_POLICY_YAML"
 
 
 def load_policy(path: Path) -> Policy:
-    """Load personal guidance. An absent file is normal, not an error."""
+    """Load personal guidance. An absent file is normal, not an error.
+
+    Something there that is not a file is an error. Docker creates a directory
+    for a bind mount whose source is missing, and read as "no policy" that
+    would classify a whole mailbox without the owner's rules and say nothing.
+    """
+    if path.exists() and not path.is_file():
+        raise ConfigError(f"{path} is not a file; create it as a file (it may be empty) or remove it")
     if not path.is_file():
         return Policy()
     return load_policy_text(path.read_text(encoding="utf-8"), source=str(path))

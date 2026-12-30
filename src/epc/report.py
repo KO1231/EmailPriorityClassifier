@@ -38,8 +38,13 @@ def subject_digest(subject: str) -> str:
 
     Enough to match a record against a thread you are holding; not enough to
     read the subject back out of the file.
+
+    The subject is the raw header, not what the prompt was given, and a header
+    can decode to half a surrogate pair, which is no character and has no
+    UTF-8. Replaced, not raised on: this runs on the main thread after the
+    thread has been classified, where an exception ends the whole run.
     """
-    return hashlib.sha256(subject.encode("utf-8")).hexdigest()[:SUBJECT_DIGEST_CHARS]
+    return hashlib.sha256(subject.encode("utf-8", "replace")).hexdigest()[:SUBJECT_DIGEST_CHARS]
 
 
 class ClassificationRecord(BaseModel):
@@ -87,6 +92,8 @@ def record_for(
     dispatched_via: Literal["direct", "sqs", "jsonl"] = "direct",
     include_reason: bool = False,
 ) -> ClassificationRecord:
+    if mutation.priority is None:
+        raise ValueError("only a classified thread has a history record")
     return ClassificationRecord(
         ts=datetime.now(UTC),
         thread_id=mutation.thread_id,

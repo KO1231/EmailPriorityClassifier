@@ -200,6 +200,22 @@ def test_a_dry_run_can_log_its_plan_without_content(tmp_path: Path) -> None:
     assert "reason" not in event
 
 
+def test_a_planned_failure_label_can_be_logged_though_it_has_no_priority(tmp_path: Path) -> None:
+    from structlog.testing import capture_logs
+
+    from epc.actions.planner import plan_failed
+
+    mutation = plan_failed(thread_id="t1", message_label_ids={"m1": set()}, failed_label_id="Label_F")
+    assert mutation is not None
+    with capture_logs() as logs:
+        sink = JsonlSink(tmp_path / "plan.jsonl", log_planned=True)
+        sink.emit(mutation)
+        sink.close()
+
+    (event,) = [entry for entry in logs if entry["event"] == "planned"]
+    assert (event["origin"], event["priority"], event["add"]) == ("failed", None, ["Label_F"])
+
+
 def test_a_dry_run_logs_nothing_unless_asked(tmp_path: Path) -> None:
     from structlog.testing import capture_logs
 

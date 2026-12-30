@@ -1,6 +1,24 @@
-# Local runs. `docker compose run --rm epc run --dry-run`
+# `docker compose up -d` keeps it running: a run, a wait, the next run.
+# `docker compose run --rm epc run --dry-run` is a single run, and exits.
 #
 # The same image is what Fargate runs; only the mounts and environment differ.
+#
+# To run the published image and build nothing, name it in .env and pull it:
+#
+#   EPC_IMAGE=ghcr.io/ko1231/emailpriorityclassifier:latest
+#   docker compose pull
+#
+# In .env, not exported: an export lasts as long as its shell, and an `up -d`
+# from another one would look for epc:local and try to build it.
+#
+# Once the image is present locally, Compose uses it and the `build` below is
+# never run, so this file is then the only one needed from the repository.
+# Without the pull, Compose tries to pull by itself and, failing that, to
+# build — which, without a checkout, fails on a missing Dockerfile.
+#
+# The container runs as UID 10001. On Linux that user has to be able to read
+# secrets/ and write log/ and .state/, and config.yml and policy.yml have to
+# exist as files first: a missing bind-mount source is created as a directory.
 
 services:
   epc:
@@ -9,7 +27,28 @@ services:
       # silicon laptop, an x86 VPS. The Fargate image is built for ARM by the
       # explicit `--platform` in the Terraform output, not from here.
       context: .
-    image: epc:local
+    image: ${EPC_IMAGE:-epc:local}
+    # What `up` starts. The program is its own scheduler: the image holds no
+    # cron, and no shell to loop in. EPC_INTERVAL is how often a run starts
+    # (45s, 5m, 1h). Set it in .env, which Compose reads for this file as well,
+    # and `docker compose up -d` again. `docker compose run … <command>`
+    # replaces this line, so a one-off is still a single run. Not with
+    # `dry_run: true` in config.yml: the program refuses to repeat a dry run,
+    # which would classify, and bill, the same mail at every interval.
+    command: ["run", "--every", "${EPC_INTERVAL:-1m}"]
+    # Brings it back after a reboot, and starts it again when a run ends in an
+    # error — a broken config.yml, a revoked token — about once a minute until
+    # that is fixed. `docker compose stop` is respected: it stays stopped.
+    restart: unless-stopped
+    # A stop lets the classifications in flight finish and their labels be
+    # written. The default of ten seconds would kill them, already paid for.
+    stop_grace_period: 1m
+    # `docker compose logs -f epc`. Capped, or a run a minute fills the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     env_file: .env
     environment:
       TZ: Asia/Tokyo
@@ -27,11 +66,18 @@ services:
       - no-new-privileges:true
 
     volumes:
+      # Both are read again at the start of every run, so an edit needs no
+      # restart — if the edit changed the file in place. A file mounted by
+      # itself is mounted by inode, and an editor that writes a new file and
+      # renames it over the old one (vim, `sed -i`) leaves the container with
+      # the old contents: after those, `docker compose restart epc`.
       - ./config.yml:/app/config.yml:ro
       - ./policy.yml:/app/policy.yml:ro
-      # Read-only because the container never writes credentials: `epc login`
-      # runs on the host, and only the durable fields are stored, so a token
-      # refresh needs no write. Storing the access token would change that.
+      # Read-only because a run never writes credentials: only the durable
+      # fields are stored, so a token refresh needs no write. Storing the access
+      # token would change that. `epc login` is the one thing that writes here.
+      # It runs on the host, or in a one-off `docker run` with this directory
+      # mounted writable.
       - ./secrets:/app/secrets:ro
       - ./log:/app/log
       - ./.state:/app/.state

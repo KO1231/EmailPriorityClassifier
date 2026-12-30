@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 from epc.classify.budget import ThreadPayload
 from epc.errors import UnusableResponseError
 from epc.priority import Priority
+from epc.security.sanitize import replace_lone_surrogates
 
 # The model's output is untrusted text. These bound what a hostile response can
 # put into logs, history files and terminals.
@@ -42,7 +43,10 @@ class Classification(BaseModel):
     @field_validator("reason")
     @classmethod
     def _bound_reason(cls, value: str) -> str:
-        return value.strip()[:MAX_REASON_CHARS]
+        # JSON can spell half a surrogate pair ("\\ud800") and a model can be
+        # talked into writing one. Left in, the reason cannot be written to a
+        # plan file or a queue, and the run that tries dies with it.
+        return replace_lone_surrogates(value).strip()[:MAX_REASON_CHARS]
 
     @field_validator("confidence")
     @classmethod
@@ -70,11 +74,16 @@ class Usage(BaseModel):
 
     input_tokens: int = 0
     output_tokens: int = 0
+    # The part of `input_tokens` a provider served from its prompt cache, and
+    # billed at a fraction of the input rate. Zero where a backend does not
+    # report it.
+    cached_input_tokens: int = 0
 
     def __add__(self, other: Usage) -> Usage:
         return Usage(
             input_tokens=self.input_tokens + other.input_tokens,
             output_tokens=self.output_tokens + other.output_tokens,
+            cached_input_tokens=self.cached_input_tokens + other.cached_input_tokens,
         )
 
 

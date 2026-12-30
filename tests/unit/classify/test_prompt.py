@@ -57,6 +57,14 @@ def test_a_missing_prompt_file_is_a_configuration_error(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 
 
+def test_a_directory_where_the_policy_should_be_is_an_error(tmp_path: Path) -> None:
+    """What Docker leaves behind when a bind mount's source is missing. Read
+    as "no policy", a mailbox would be classified without the owner's rules."""
+    (tmp_path / "policy.yml").mkdir()
+    with pytest.raises(ConfigError, match="is not a file"):
+        load_policy(tmp_path / "policy.yml")
+
+
 def test_an_absent_policy_file_is_normal(tmp_path: Path) -> None:
     """Personal policy is optional; the generic prompts stand on their own."""
     assert load_policy(tmp_path / "policy.yml").guidance == []

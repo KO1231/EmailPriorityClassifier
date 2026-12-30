@@ -83,6 +83,27 @@ def resolve_priority_labels(
     return resolved
 
 
+def resolve_failed_label(labels: Iterable[GmailLabel], name: str | None) -> str | None:
+    """The ID of the configured failure label, or None when none is configured.
+
+    Raises:
+        LabelResolutionError: if a name is configured and the mailbox has no
+            such label. Found at startup like the priority labels, not at the
+            moment a thread first needs it.
+    """
+    if name is None:
+        return None
+    by_name = {label.name: label.id for label in labels}
+    if name not in by_name:
+        suggestions = difflib.get_close_matches(name, by_name.keys(), n=3, cutoff=0.6)
+        hint = f" Did you mean: {', '.join(repr(s) for s in suggestions)}?" if suggestions else ""
+        raise LabelResolutionError(
+            f"labels.failed names {name!r}, which does not exist in this mailbox.{hint}\n"
+            "Create it in Gmail or with `epc labels --create`, or remove labels.failed from the config."
+        )
+    return by_name[name]
+
+
 def _missing_label_message(missing: Mapping[Priority, str], by_name: Mapping[str, str]) -> str:
     """An error a person can act on without going to look anything up."""
     lines = ["Gmail label(s) named in the config do not exist in this mailbox:"]

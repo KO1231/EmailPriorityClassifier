@@ -12,9 +12,11 @@ from google.oauth2.credentials import Credentials
 
 from epc.errors import CredentialError
 from epc.gmail.auth import (
+    PASTE_REDIRECT_URI,
     SCOPES,
     LocalFileCredentialStore,
     authorise,
+    code_from_redirect,
     deserialise,
     load_credentials,
     serialise,
@@ -106,6 +108,26 @@ class FakeFlow:
         FakeFlow.last_kwargs = kwargs
         return self._granted
 
+    # The half used when the browser is on another machine.
+
+    redirect_uri: str | None = None
+    fetched_code: ClassVar[str | None] = None
+    fetch_error: ClassVar[Exception | None] = None
+
+    def authorization_url(self, **kwargs: Any) -> tuple[str, str]:
+        # With where the flow had been told to send the browser by then.
+        FakeFlow.last_kwargs = {**kwargs, "redirect_uri": self.redirect_uri}
+        return "https://accounts.example.invalid/auth?state=the-state", "the-state"
+
+    def fetch_token(self, *, code: str) -> None:
+        if FakeFlow.fetch_error is not None:
+            raise FakeFlow.fetch_error
+        FakeFlow.fetched_code = code
+
+    @property
+    def credentials(self) -> Credentials:
+        return self._granted
+
 
 @pytest.fixture
 def client_secrets(tmp_path: Path) -> Path:
@@ -177,6 +199,152 @@ def test_login_stores_nothing_without_a_refresh_token(client_secrets: Path, monk
     store = MemoryStore("previous")
     with pytest.raises(CredentialError, match="did not issue a refresh token"):
         authorise(store, client_secrets_file=client_secrets)
+    assert store.payload == "previous"
+
+
+# --------------------------------------------------------------------------
+# Login with the browser on another machine
+# --------------------------------------------------------------------------
+
+
+def redirect(**params: str) -> str:
+    return PASTE_REDIRECT_URI + "?" + "&".join(f"{key}={value}" for key, value in params.items())
+
+
+@pytest.fixture(autouse=True)
+def _reset_fake_flow() -> None:
+    FakeFlow.fetched_code = None
+    FakeFlow.fetch_error = None
+
+
+def test_login_without_a_browser_stores_what_the_pasted_address_grants(
+    client_secrets: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The credential is issued on the machine that will use it. Nothing is
+    authorised on a laptop and copied over."""
+    grant(monkeypatch, FAKE)
+    store = MemoryStore()
+    shown: list[str] = []
+
+    def paste(url: str) -> str:
+        shown.append(url)
+        return redirect(state="the-state", code="4/the-code", scope="x")
+
+    authorise(store, client_secrets_file=client_secrets, paste_redirect=paste)
+
+    assert shown == ["https://accounts.example.invalid/auth?state=the-state"]
+    assert FakeFlow.fetched_code == "4/the-code"
+    assert json.loads(store.payload or "")["refresh_token"] == FAKE.refresh_token
+    # Same reason as in the browser flow: no consent screen, no refresh token.
+    assert FakeFlow.last_kwargs.get("prompt") == "consent"
+    # Without it Google has nowhere to send the browser, and refuses the request.
+    assert FakeFlow.last_kwargs.get("redirect_uri") == PASTE_REDIRECT_URI
+
+
+def test_login_without_a_browser_never_starts_a_local_server(
+    client_secrets: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant(monkeypatch, FAKE)
+
+    def no_server(_self: FakeFlow, **_kwargs: Any) -> Credentials:
+        raise AssertionError("there is no browser here to reach a local server")
+
+    monkeypatch.setattr(FakeFlow, "run_local_server", no_server)
+    authorise(
+        MemoryStore(),
+        client_secrets_file=client_secrets,
+        paste_redirect=lambda _url: redirect(state="the-state", code="c"),
+    )
+
+
+def test_a_pasted_address_from_another_attempt_is_refused(
+    client_secrets: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant(monkeypatch, FAKE)
+    store = MemoryStore("previous")
+    with pytest.raises(CredentialError, match="different login attempt"):
+        authorise(
+            store,
+            client_secrets_file=client_secrets,
+            paste_redirect=lambda _url: redirect(state="someone-elses", code="c"),
+        )
+    assert FakeFlow.fetched_code is None
+    assert store.payload == "previous"
+
+
+@pytest.mark.parametrize(
+    ("pasted", "message"),
+    [
+        ("", "no authorisation code"),
+        ("4/just-the-code", "no authorisation code"),
+        (PASTE_REDIRECT_URI, "no authorisation code"),
+        (redirect(state="the-state", error="access_denied"), "not granted: access_denied"),
+        (redirect(code="c"), "different login attempt"),
+    ],
+    ids=["nothing", "bare-code", "no-query", "cancelled", "no-state"],
+)
+def test_what_was_pasted_has_to_be_the_whole_redirect(pasted: str, message: str) -> None:
+    with pytest.raises(CredentialError, match=message):
+        code_from_redirect(pasted, expected_state="the-state")
+
+
+@pytest.mark.parametrize(
+    ("pasted", "message"),
+    [
+        ("http://[x/?code=a", "no authorisation code"),
+        (PASTE_REDIRECT_URI + "?state=\u3042&code=c", "different login attempt"),
+        (PASTE_REDIRECT_URI + "?state=the-state%E3%81%82&code=c", "different login attempt"),
+    ],
+    ids=["unclosed-bracket", "non-ascii-state", "encoded-non-ascii-state"],
+)
+def test_odd_pasted_text_is_an_error_message_not_a_traceback(pasted: str, message: str) -> None:
+    """Whatever ends up on the clipboard ends up here."""
+    with pytest.raises(CredentialError, match=message):
+        code_from_redirect(pasted, expected_state="the-state")
+
+
+def test_a_pasted_error_cannot_write_control_characters_to_the_terminal() -> None:
+    """The reason is echoed back, and the address it came from may not be Google's."""
+    pasted = redirect(state="the-state", error="%1b%5b31maccess_denied%07%0a")
+    with pytest.raises(CredentialError) as caught:
+        code_from_redirect(pasted, expected_state="the-state")
+    assert str(caught.value) == "authorisation was not granted: 31maccess_denied"
+
+
+def test_a_token_exchange_that_never_reached_google_does_not_blame_the_code(
+    client_secrets: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant(monkeypatch, FAKE)
+    FakeFlow.fetch_error = ConnectionError("Name or service not known")
+    with pytest.raises(CredentialError, match="ConnectionError") as caught:
+        authorise(
+            MemoryStore(),
+            client_secrets_file=client_secrets,
+            paste_redirect=lambda _url: redirect(state="the-state", code="c"),
+        )
+    assert "oauth2.googleapis.com" in str(caught.value)
+
+
+def test_the_pasted_address_may_carry_whitespace() -> None:
+    """Terminals add a newline; copying from an address bar adds worse."""
+    pasted = "  " + redirect(state="the-state", code="4/abc") + "\n"
+    assert code_from_redirect(pasted, expected_state="the-state") == "4/abc"
+
+
+def test_a_code_google_rejects_is_a_credential_error_that_does_not_quote_it(
+    client_secrets: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant(monkeypatch, FAKE)
+    FakeFlow.fetch_error = RuntimeError("invalid_grant for code 4/the-code")
+    store = MemoryStore("previous")
+    with pytest.raises(CredentialError) as caught:
+        authorise(
+            store,
+            client_secrets_file=client_secrets,
+            paste_redirect=lambda _url: redirect(state="the-state", code="4/the-code"),
+        )
+    assert "4/the-code" not in str(caught.value)
+    assert "epc login --no-browser" in str(caught.value)
     assert store.payload == "previous"
 
 

@@ -3,7 +3,13 @@
 import pytest
 
 from epc.errors import ConfigError, LabelResolutionError
-from epc.gmail.labels import GmailLabel, name_by_id, parse_labels, resolve_priority_labels
+from epc.gmail.labels import (
+    GmailLabel,
+    name_by_id,
+    parse_labels,
+    resolve_failed_label,
+    resolve_priority_labels,
+)
 from epc.priority import Priority
 
 MAILBOX = [
@@ -95,3 +101,18 @@ def test_a_labels_list_response_parses() -> None:
     )
     assert [label.name for label in parsed] == ["INBOX", "Work", ""]
     assert parsed[1].type == "user"
+
+
+def test_the_failure_label_resolves_like_the_others() -> None:
+    assert resolve_failed_label(MAILBOX, "Receipts") == "Label_9"
+
+
+def test_no_failure_label_is_fine() -> None:
+    assert resolve_failed_label(MAILBOX, None) is None
+
+
+def test_a_missing_failure_label_fails_at_startup_and_names_the_fix() -> None:
+    with pytest.raises(LabelResolutionError, match=r"labels\.failed names '#/Faild'") as caught:
+        resolve_failed_label([*MAILBOX, GmailLabel(id="Label_F", name="#/Failed")], "#/Faild")
+    assert "'#/Failed'" in str(caught.value)
+    assert "epc labels --create" in str(caught.value)

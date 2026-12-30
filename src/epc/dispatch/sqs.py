@@ -62,9 +62,9 @@ class SqsSink:
             return
         self._buffer.append(mutation)
         if len(self._buffer) >= self._batch_size:
-            self._flush()
+            self.flush()
 
-    def _flush(self) -> None:
+    def flush(self) -> None:
         if not self._buffer:
             return
         batch, self._buffer = self._buffer, []
@@ -93,7 +93,7 @@ class SqsSink:
             self._failures.append(f"{thread_id}: {failure.get('Code')} {failure.get('Message')}")
 
     def close(self) -> ApplyReport:
-        self._flush()
+        self.flush()
         # Nothing was applied here — the consumer does that. Reporting the
         # enqueue count as `applied` would claim work that has not happened.
         return ApplyReport(

@@ -1,8 +1,8 @@
 """Selecting a classifier backend.
 
 Imports are deferred on purpose. Each backend pulls in a different dependency —
-the OpenAI SDK, boto3 — and the dependency split in `pyproject.toml` exists so
-that the apply worker can install neither. Importing all three eagerly would
+the OpenAI SDK, the Anthropic SDK, boto3 — and the dependency split in `pyproject.toml` exists so
+that the apply worker can install none of them. Importing them all eagerly would
 make the choice meaningless and the deployment fat.
 """
 
@@ -22,13 +22,33 @@ def build_classifier(settings: Settings, renderer: PromptRenderer) -> Classifier
 
     match llm.backend:
         case "openai":
+            from openai import OpenAIError
+
             from epc.classify.openai_backend import OpenAIClassifier
 
-            return OpenAIClassifier(
+            try:
+                return OpenAIClassifier(
+                    model=llm.model,
+                    renderer=renderer,
+                    reasoning_effort=llm.reasoning_effort,
+                    verbosity=llm.verbosity,
+                    max_output_tokens=llm.max_output_tokens,
+                )
+            except OpenAIError as exc:
+                # The SDK refuses to build a client without a key. Left to
+                # escape, that is a traceback where a sentence would do.
+                raise ConfigError(
+                    "the openai backend has no credential: set OPENAI_API_KEY "
+                    "(in .env, or the secret the deployment injects)"
+                ) from exc
+
+        case "anthropic":
+            from epc.classify.anthropic_backend import AnthropicClassifier
+
+            return AnthropicClassifier(
                 model=llm.model,
                 renderer=renderer,
-                reasoning_effort=llm.reasoning_effort,
-                verbosity=llm.verbosity,
+                effort=llm.reasoning_effort,
                 max_output_tokens=llm.max_output_tokens,
             )
 

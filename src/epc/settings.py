@@ -24,12 +24,13 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_settings import (
     BaseSettings,
     InitSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
+    SettingsError,
     YamlConfigSettingsSource,
 )
 
@@ -403,12 +404,29 @@ def load_settings(
     takes it from the class, and mutating that on the shared class would leak
     between calls and between tests.
     """
-    if config_text is not None:
-        data = parse_yaml_mapping(config_text, source=CONFIG_ENV)
+    source = CONFIG_ENV
+    if config_text is None and config_path is not None:
+        # Read here, and not left to the settings library: everything that can
+        # be wrong with the file then comes out as an error that names it. Left
+        # alone, a file the process may not read, one that is not text, or one
+        # that is a list was a traceback, which is all a restarting service
+        # would have to say about a mount with the wrong owner.
+        try:
+            config_text = config_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ConfigError(f"{config_path} is not UTF-8 text") from exc
+        except OSError as exc:
+            raise ConfigError(f"{config_path} cannot be read: {exc.strerror or type(exc).__name__}") from exc
+        source = str(config_path)
 
-        class _TextScopedSettings(Settings):
-            # No file is read, so none is named; otherwise pydantic-settings
-            # warns that the class-level `yaml_file` went unused.
+    try:
+        if config_text is None:
+            return Settings(**overrides)
+        data = parse_yaml_mapping(config_text, source=source)
+
+        class _ScopedSettings(Settings):
+            # No file is read by the library, so none is named; otherwise
+            # pydantic-settings warns that the class-level `yaml_file` went unused.
             model_config = SettingsConfigDict(yaml_file=None)
 
             @classmethod
@@ -422,15 +440,35 @@ def load_settings(
             ) -> tuple[PydanticBaseSettingsSource, ...]:
                 return (init_settings, env_settings, InitSettingsSource(settings_cls, init_kwargs=data))
 
-        return _TextScopedSettings(**overrides)
+        return _ScopedSettings(**overrides)
+    except SettingsError as exc:
+        # An `EPC__…` variable holding something that is not the JSON a
+        # structured setting needs. The library names the field, not the value.
+        raise ConfigError(f"an environment variable could not be read as a setting: {exc}") from exc
 
-    if config_path is None:
-        return Settings(**overrides)
 
-    class _FileScopedSettings(Settings):
-        model_config = SettingsConfigDict(**{**Settings.model_config, "yaml_file": config_path})
+def validation_problems(exc: ValidationError) -> str:
+    """Which settings are wrong and how, without the input pydantic quotes.
 
-    return _FileScopedSettings(**overrides)
+    A key pasted into the wrong file should not be copied into an error that
+    ends up in a log. The message itself is kept, so an unknown key is still
+    named, and a validator of this package that quotes what it rejects still
+    does.
+    """
+    return "; ".join(f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors())
+
+
+def _yaml_problem(exc: yaml.YAMLError) -> str:
+    """Where and what, without the text around it.
+
+    PyYAML quotes the offending line when it has the text, and that line is
+    someone's configuration or personal policy.
+    """
+    problem = getattr(exc, "problem", None) or type(exc).__name__
+    mark = getattr(exc, "problem_mark", None)
+    if mark is None:
+        return str(problem)
+    return f"line {mark.line + 1}, column {mark.column + 1}: {problem}"
 
 
 def parse_yaml_mapping(text: str, *, source: str) -> dict[str, Any]:
@@ -438,9 +476,9 @@ def parse_yaml_mapping(text: str, *, source: str) -> dict[str, Any]:
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ConfigError(f"{source} is not valid YAML: {exc}") from exc
+        raise ConfigError(f"{source} is not valid YAML: {_yaml_problem(exc)}") from exc
     if data is None:
         return {}
-    if not isinstance(data, dict):
-        raise ConfigError(f"{source} must be a mapping")
+    if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
+        raise ConfigError(f"{source} must be a mapping of names to values")
     return data

@@ -132,6 +132,9 @@ observability:
   log_level: INFO
   # JSON when something is going to parse the output; readable text otherwise.
   log_json: false
+  # A file that also gets every warning and error, and a copy of what each run
+  # printed. Rotated at 5 MB; rotated files are gzipped and 20 are kept.
+  # compose.yaml sets this to log/epc.log by itself.
   # log_file: log/epc.log
 
   # Where to record what was decided — thread ID, a digest of the subject, the

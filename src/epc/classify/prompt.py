@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from epc.classify.budget import ThreadPayload
 from epc.errors import ConfigError
@@ -119,9 +119,14 @@ def load_policy(path: Path) -> Policy:
 
 def load_policy_text(text: str, *, source: str = POLICY_ENV) -> Policy:
     """Personal guidance from YAML text rather than a file."""
-    from epc.settings import parse_yaml_mapping
+    from epc.settings import parse_yaml_mapping, validation_problems
 
-    return Policy(**parse_yaml_mapping(text, source=source))
+    try:
+        return Policy(**parse_yaml_mapping(text, source=source))
+    except ValidationError as exc:
+        # Named as the policy's. Left to the caller, it is reported as an error
+        # in the configuration, which sends whoever reads it to the wrong file.
+        raise ConfigError(f"{source}: invalid ({validation_problems(exc)})") from exc
 
 
 class RenderedPrompt(BaseModel):

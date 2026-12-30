@@ -33,6 +33,7 @@ import threading
 import time
 from collections.abc import Sequence
 from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,7 +41,7 @@ from pydantic import ValidationError
 
 from epc import __version__
 from epc.errors import ConfigError, CredentialError, EpcError
-from epc.settings import CONFIG_ENV, DEFAULT_CONFIG_FILENAME, Settings, load_settings
+from epc.settings import CONFIG_ENV, DEFAULT_CONFIG_FILENAME, Settings, load_settings, validation_problems
 
 if TYPE_CHECKING:  # pragma: no cover
     from epc.actions.model import ThreadMutation
@@ -409,8 +410,20 @@ def _run_every(args: argparse.Namespace, interval: float) -> int:
             # Asked to stop while waiting, nothing is in flight: leave at once.
             if stopping.wait(max(0.0, started + interval - time.monotonic())):
                 break
-    print("Stopped on request.")
+    _say("Stopped on request.")
     return code
+
+
+def _say(text: str = "") -> None:
+    """Print, and leave a copy in the log file if one is configured.
+
+    A container's own log goes when the container is replaced. The log file is
+    the record that stays, so the result of a run belongs in it too.
+    """
+    from epc.logging import copy_to_log_file
+
+    print(text)
+    copy_to_log_file(text)
 
 
 def _run_once(args: argparse.Namespace, stopping: threading.Event | None = None) -> int:
@@ -485,25 +498,25 @@ def _run_once(args: argparse.Namespace, stopping: threading.Event | None = None)
     # Printed after the run rather than before, so that a run with nothing to
     # do — most of them, on a one-minute schedule — leaves a single line.
     if summary.nothing_to_do:
-        print(summary.render_idle())
+        _say(summary.render_idle())
         return EXIT_OK
 
-    print(f"Query: {pipeline.search_query()}")
+    _say(f"Query: {pipeline.search_query()}")
     if writes_nothing:
-        print(f"Dry run - planned changes go to {settings.dispatch.jsonl_path}, nothing is applied.")
+        _say(f"Dry run - planned changes go to {settings.dispatch.jsonl_path}, nothing is applied.")
     elif sink_kind == "sqs":
-        print(f"Dispatching to {settings.dispatch.queue_url}; another process applies them.")
-    print()
-    print(summary.render())
+        _say(f"Dispatching to {settings.dispatch.queue_url}; another process applies them.")
+    _say()
+    _say(summary.render())
     if summary.interrupted:
-        print("\nStopped on request. Everything already classified was flushed;")
-        print("the rest still has no label, so it comes back next run.")
+        _say("\nStopped on request. Everything already classified was flushed;")
+        _say("the rest still has no label, so it comes back next run.")
     elif summary.halted:
-        print("\nStopped starting new classifications after too many failures in a row.")
-        print("Everything already classified was flushed; the rest comes back next run.")
+        _say("\nStopped starting new classifications after too many failures in a row.")
+        _say("Everything already classified was flushed; the rest comes back next run.")
 
     if writes_nothing:
-        print(f"\nReplay with:  epc apply {settings.dispatch.jsonl_path}")
+        _say(f"\nReplay with:  epc apply {settings.dispatch.jsonl_path}")
     return EXIT_PARTIAL if summary.had_failures else EXIT_OK
 
 
@@ -679,10 +692,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handler(args)
     except ValidationError as exc:
         print(f"{_config_source(args.config)}: invalid\n\n{exc}", file=sys.stderr)
+        # Where and what, without the values.
+        _record_fatal(args, f"{_config_source(args.config)}: invalid ({validation_problems(exc)})")
         return EXIT_FATAL
     except EpcError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        _record_fatal(args, str(exc))
         return EXIT_FATAL
+
+
+# What compose.yaml sets, read here by name for the one case where the
+# configuration that would say it cannot be read.
+_LOG_FILE_ENV = "EPC__OBSERVABILITY__LOG_FILE"
+
+
+def _record_fatal(args: argparse.Namespace, text: str) -> None:
+    """Leave the error that ended the command in the log file, with its time.
+
+    This is what explains, weeks later, why a service kept restarting: the
+    container's own log is gone by then. Dated here, since nothing else on the
+    line is.
+
+    The log file is normally named by the configuration, and the commonest
+    error of all is a configuration that will not load. For a run, the file
+    named in the environment is used when nothing else has set one up, so that
+    case leaves a line too, on every restart.
+    """
+    from epc.logging import configure_logging, copy_to_log_file, has_log_file
+
+    named = os.environ.get(_LOG_FILE_ENV)
+    if not has_log_file() and args.command == "run" and named:
+        try:
+            configure_logging(log_file=Path(named))
+        except OSError:
+            return
+    # One line: a YAML error is several, and this file is read with grep.
+    copy_to_log_file(f"{datetime.now().astimezone():%Y-%m-%d %H:%M:%S%z} error: {' '.join(text.split())}")
 
 
 if __name__ == "__main__":

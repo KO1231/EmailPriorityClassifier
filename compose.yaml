@@ -44,14 +44,22 @@ services:
     # written. The default of ten seconds would kill them, already paid for.
     stop_grace_period: 1m
     # `docker compose logs -f epc`. Capped, or a run a minute fills the disk.
+    # This log belongs to the container and goes with it: `up -d` after a change
+    # makes a new container. The record that stays is log/epc.log, below.
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "5"
+        compress: "true"
     env_file: .env
     environment:
       TZ: Asia/Tokyo
+      # The log that is kept: what each run printed, and every warning and
+      # error. In ./log on the host, so it outlives the container. Rotated at
+      # 5 MB with the rotated files gzipped (epc.log.1.gz is the newest), 20 of
+      # them kept. Set here, so it overrides observability.log_file in config.yml.
+      EPC__OBSERVABILITY__LOG_FILE: log/epc.log
       # A container's own localhost is itself, so a local model server on the
       # host needs naming explicitly. Only used by `llm.backend: local`.
       # EPC__LLM__BASE_URL: http://host.docker.internal:1234/v1

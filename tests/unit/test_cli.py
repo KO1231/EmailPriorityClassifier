@@ -632,6 +632,193 @@ def test_an_empty_run_that_failed_is_not_quiet(
     assert any("run state could not be saved" in line for line in lines)
 
 
+@pytest.fixture
+def log_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A run configured to keep a log file, with logging put back afterwards."""
+    import logging
+
+    import structlog
+
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    path = tmp_path / "log" / "epc.log"
+    monkeypatch.setenv("EPC__OBSERVABILITY__LOG_FILE", str(path))
+    yield path
+    for handler in root.handlers:
+        if handler not in handlers:
+            handler.close()
+    root.handlers[:] = handlers
+    root.setLevel(level)
+    logging.getLogger("epc.output").handlers.clear()
+    logging.getLogger("epc.output").propagate = True
+    structlog.reset_defaults()
+
+
+def test_what_a_run_prints_is_kept_in_the_log_file(
+    no_config_here: Path, log_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The container's own log goes when the container is replaced. The file is
+    what is left to say what the runs did."""
+    from epc.pipeline import RunSummary
+
+    _code, lines = run_with_summary(monkeypatch, capsys, RunSummary(listed=1, classified=1, dispatched_via="jsonl"))
+    assert log_file.read_text(encoding="utf-8").strip().splitlines() == lines
+
+
+def test_a_run_with_nothing_to_do_leaves_its_one_line_in_the_log_file(
+    no_config_here: Path, log_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from epc.pipeline import RunSummary
+
+    run_with_summary(monkeypatch, capsys, RunSummary(elapsed_seconds=2.5))
+    (line,) = log_file.read_text(encoding="utf-8").splitlines()
+    assert "nothing to do (2.5s)" in line
+
+
+def test_a_config_file_that_is_not_yaml_is_an_error_not_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config.yml"
+    config.write_text('labels:\n  p1: "#/P1"\n   p2: one space too many\n', encoding="utf-8")
+
+    assert main(["config", "validate", "--config", str(config)]) == EXIT_FATAL
+    err = capsys.readouterr().err
+    assert err.startswith(f"error: {config} is not valid YAML")
+
+
+@pytest.mark.parametrize(
+    ("broken", "expected"),
+    [
+        ('labels:\n  p1: "#/P1"\n   p2: one space too many\n', "is not valid YAML"),
+        (VALID_CONFIG + "not_a_setting: sk-pasted-by-mistake\n", "not_a_setting: Extra inputs are not permitted"),
+    ],
+)
+def test_a_config_that_will_not_load_still_leaves_a_line_in_the_log_file(
+    broken: str, expected: str, tmp_path: Path, log_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The commonest reason a service keeps restarting, and the one case where
+    the configuration cannot say where the log file is. compose.yaml names the
+    file in the environment, and that is enough to write the line."""
+    config = tmp_path / "config.yml"
+    config.write_text(broken, encoding="utf-8")
+
+    assert main(["run", "--config", str(config), "--prompts", str(REPO / "prompts")]) == EXIT_FATAL
+    (line,) = log_file.read_text(encoding="utf-8").splitlines()
+    assert line.startswith("20")
+    assert expected in line
+    # What was typed is on the console for whoever is there, and not in a file.
+    assert "sk-pasted-by-mistake" not in line
+
+
+def test_a_config_file_the_process_may_not_read_is_an_error_not_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mounted file with the wrong owner: the commonest way a container
+    cannot read its configuration."""
+    config = tmp_path / "config.yml"
+    config.write_text(VALID_CONFIG, encoding="utf-8")
+    real_read = Path.read_text
+
+    def read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == config:
+            raise PermissionError(13, "Permission denied")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    assert main(["config", "validate", "--config", str(config)]) == EXIT_FATAL
+    assert capsys.readouterr().err.strip() == f"error: {config} cannot be read: Permission denied"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"- a\n- list\n", "must be a mapping of names to values"),
+        (b"just a sentence\n", "must be a mapping of names to values"),
+        (b"1: one\n2: two\n", "must be a mapping of names to values"),
+        (b"labels:\n  p1: \xff\xfe\n", "is not UTF-8 text"),
+    ],
+)
+def test_a_config_file_of_the_wrong_shape_is_an_error_not_a_traceback(
+    content: bytes, expected: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config.yml"
+    config.write_bytes(content)
+
+    assert main(["config", "validate", "--config", str(config)]) == EXIT_FATAL
+    assert capsys.readouterr().err.strip() == f"error: {config} {expected}"
+
+
+def test_a_variable_that_is_not_the_json_a_setting_needs_is_an_error_not_a_traceback(
+    no_config_here: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("EPC_CONFIG_YAML", VALID_CONFIG)
+    monkeypatch.setenv("EPC__LABELS", "{not json")
+
+    assert main(["config", "validate"]) == EXIT_FATAL
+    err = capsys.readouterr().err
+    assert err.startswith("error: an environment variable could not be read as a setting")
+    assert "Traceback" not in err
+
+
+def test_a_yaml_error_says_where_without_quoting_the_line(
+    no_config_here: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Given the text, the YAML library quotes the line it stopped at. That
+    line is someone's configuration, and the error goes to a log file."""
+    monkeypatch.setenv("EPC_CONFIG_YAML", "labels:\n  p1: one\n  bad: x: y sk-pasted-by-mistake\n")
+
+    assert main(["config", "validate"]) == EXIT_FATAL
+    err = capsys.readouterr().err
+    assert err.startswith("error: EPC_CONFIG_YAML is not valid YAML: line 3, column ")
+    assert "sk-pasted-by-mistake" not in err
+
+
+def test_a_policy_of_the_wrong_shape_is_reported_as_the_policy_s(
+    no_config_here: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reported as an invalid configuration, it sent whoever read it to the
+    wrong file."""
+    monkeypatch.setenv("EPC_CONFIG_YAML", VALID_CONFIG)
+    policy = no_config_here / "policy.yml"
+    policy.write_text("guidance: one sentence where a list belongs, sk-pasted-by-mistake\n", encoding="utf-8")
+
+    code = main(["prompt", "render", "--policy", str(policy), "--prompts", str(REPO / "prompts")])
+    err = capsys.readouterr().err
+    assert code == EXIT_FATAL
+    assert err.startswith(f"error: {policy}: invalid (guidance: ")
+    assert "sk-pasted-by-mistake" not in err
+
+
+def test_only_a_run_sets_up_the_log_file_for_an_error(
+    tmp_path: Path, log_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`config validate` on a broken file is someone checking, at a terminal."""
+    config = tmp_path / "config.yml"
+    config.write_text("labels: [not, a, mapping]\n", encoding="utf-8")
+
+    assert main(["config", "validate", "--config", str(config)]) == EXIT_FATAL
+    assert not log_file.exists()
+
+
+def test_the_error_that_ended_a_run_is_kept_in_the_log_file_with_its_time(
+    no_config_here: Path, log_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What explains, afterwards, why a service kept restarting."""
+    monkeypatch.setenv("EPC_CONFIG_YAML", VALID_CONFIG)
+
+    def no_credentials(_settings: object) -> object:
+        raise CredentialError("no Gmail credentials are stored yet")
+
+    monkeypatch.setattr("epc.cli._gmail_client", no_credentials)
+
+    assert main(["run", "--prompts", str(REPO / "prompts")]) == EXIT_FATAL
+    (line,) = log_file.read_text(encoding="utf-8").splitlines()
+    assert line.endswith("error: no Gmail credentials are stored yet")
+    assert line.startswith("20")
+    assert "error: no Gmail credentials are stored yet" in capsys.readouterr().err
+
+
 # --------------------------------------------------------------------------
 # epc run --every
 # --------------------------------------------------------------------------

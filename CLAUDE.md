@@ -163,6 +163,38 @@ records are kept under both show what is really sent.
 enums. `logging.py::redact` replaces content-bearing keys anyway, so a future mistake
 leaks a truncated line instead of a mailbox.
 
+**The log file is the record that stays, so it also gets what a run prints.** A
+container's own log is deleted with the container, and `docker compose up -d` after any
+change makes a new one. `observability.log_file` sits in the mounted `log/` instead;
+`compose.yaml` sets it. Log records alone would not say what the runs did: they are
+warnings and errors, and a run's result is printed, not logged. So `cli.py::_say` prints
+and hands the same text to `logging.py::copy_to_log_file`, and the error that ends a run
+is copied with a timestamp. That text bypasses the processors on purpose. It is the
+program's own report, and the cap would cut a summary in half. It goes through one
+handler shared with the log records, since two handlers on one file would each rotate
+it. Rotated files are gzipped, and only `LOG_FILE_BACKUPS` of them are kept: a disk
+that fills stops the runs as well as the log. The rotation compresses first and makes
+room afterwards, so one that cannot be done (a full disk) discards nothing and is tried
+again later; the stock handler shifts the older files first, and rotated the history
+away one failed attempt at a time. The live file is emptied in place, not replaced, so a
+one-off run writing to it beside the long-running one keeps writing to the same file.
+The file is never coloured, whatever the console is. An error that ends a run before
+the configuration has loaded would have no log file to go to, and that is the commonest
+reason a service keeps restarting, so for `run` the file named in
+`EPC__OBSERVABILITY__LOG_FILE` is used then (`cli.py::_record_fatal`). A validation
+error is copied as field and message, without the input pydantic quotes beside them: a
+key pasted into the wrong file should not land in a log as well. That is not a promise
+that no value appears. An unknown key is named, and this package's own validators quote
+what they reject (duplicate label names, say). A YAML error is reported as line, column
+and problem for the same reason: given the text, the library quotes the line.
+For any of this to be a line and not a traceback, the failure has to be a `ConfigError`.
+`load_settings` reads the file itself, so a config the process may not read (a mount
+with the wrong owner), one that is not UTF-8 and one that is not a mapping are named
+errors, as a bad `EPC__…` variable is, and a policy of the wrong shape is reported as
+the policy's and not as the configuration's. Not every case is covered. A `policy.yml`
+that cannot be read, a YAML value the parser chokes on (an impossible date), and a log
+file that cannot be written are still tracebacks, which name the file and the reason.
+
 **The history file records a subject digest and a sender domain, never the mail.** It
 outlives the run, gets copied to S3, and ends up in backups. Default is off. The model's
 `reason` is omitted too unless `history_include_reason`: the model writes it about the
@@ -193,7 +225,8 @@ cron, and no shell to loop in. A scheduler in a second container would need the 
 socket, which is root on the host. One process running in turn cannot overlap itself,
 which is what `flock` did under cron. Each run is a whole `epc run`: configuration,
 policy and every client are built again, so an edit takes effect at the next run, and
-nothing is carried from one run to the next but the stop request. The interval is start
+nothing is carried from one run to the next but the stop request and, in `logging.py`,
+when a log file's rotation may next be tried. The interval is start
 to start. The loop carries on only after a run that completed (exit 0 or 2). An error
 that ends a run ends the process, and retrying is left to whatever restarts it: in
 `compose.yaml`, `restart: unless-stopped`, which is also what brings the service back

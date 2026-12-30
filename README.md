@@ -395,11 +395,12 @@ EPC_INTERVAL=5m
 - **サーバを再起動しても戻ります。** `restart: unless-stopped` を付けてあります。`docker compose stop` で止めたものは、再起動後も止まったままです。
 - **設定の誤りや認証の失効では、直すまで起動し直しを繰り返します。** 間隔は最大で1分ほどです。`docker compose ps` に `Restarting` と出て、`docker compose logs` に原因が出ます。直せば、次の起動から動きます。
 - **`config.yml` と `policy.yml` は毎回読み直します。** ただし、ファイルを作り直して置き換えるエディタ（vim や `sed -i`）で編集した場合は、コンテナからは古い内容が見えたままになります。そのときは `docker compose restart epc` を実行してください。
-- **ログは Docker が持ちます。** 10 MB のファイル5つまでで、古いものから消えます。
+- **ログは `log/epc.log` に残ります。** 各実行の結果と、警告・エラーが入ります。ホスト側の `log/` に書くので、コンテナを作り直しても消えません。5 MB ごとに切り替わり、古いものは gzip にして20個まで残します（`epc.log.1.gz` が一番新しいもの）。`zcat log/epc.log.3.gz` や `zgrep` で読めます。
+- **`docker compose logs` で見えるのは、今のコンテナの分だけです。** こちらは Docker が持っていて、`docker compose up -d` でコンテナを作り直すと消えます。10 MB のファイル5つまでです。
 - **1回だけ実行する `docker compose run --rm epc run --dry-run` は、これまでどおり使えます。**
 - **dry run のままでは常駐できません。** `config.yml` が `dry_run: true` だと、起動時にエラーで止まります。dry run はラベルを付けないので、常駐させると同じメールを毎回分類して課金し続けるためです。dry run は1回だけの実行で使ってください。
 
-cron から `docker compose run` を毎分起動していた場合は、その行を消して `docker compose up -d` に替えられます。`flock` による重複防止も要りません。
+cron から `docker compose run` を毎分起動していた場合は、その行を消して `docker compose up -d` に替えられます。`flock` による重複防止も、出力のファイルへのリダイレクトも要りません。
 
 `latest` は `main` に合わせて動きます。同時に公開される `sha-xxxxxxx` のタグは、どのコミットから作ったかを表します。中身を完全に固定したいときは digest（`@sha256:...`）で指定してください。
 

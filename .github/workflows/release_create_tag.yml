@@ -1,0 +1,102 @@
+name: release_create_tag
+run-name: Tag v${{ inputs.version }} on main
+
+# The first of two steps, both started by hand. This one names a commit: it
+# puts the tag on the head of main and publishes nothing. The second,
+# release_tag_version.yml, builds from that tag and publishes.
+#
+# The tag is what a release is made from, and once a release is published its
+# tag can never be moved, deleted or used again. So everything that could make
+# a tag wrong is refused here, before it exists.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to tag on main, without the v, for example 2.1.0
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release_create_tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to push the tag
+    env:
+      # Read from the environment, never pasted into a script: the input is
+      # text someone typed.
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: The version is a version
+        run: |
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::'$VERSION' is not a version. Write three numbers without the v, for example 2.1.0."
+            exit 1
+          fi
+
+      # Whatever branch the workflow was started from, the tag goes on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: main declares that version
+        run: |
+          declared=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [[ "$declared" != "$VERSION" ]]; then
+            echo "::error::pyproject.toml on main says $declared, not $VERSION. Merge the version bump into main first, or tag $declared."
+            exit 1
+          fi
+
+      - name: The tag does not exist yet
+        run: |
+          status=0
+          git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" > /dev/null || status=$?
+          case "$status" in
+            2) ;; # no such tag
+            0)
+              echo "::error::v$VERSION already exists. A tag is never moved: bump the version and tag that."
+              exit 1
+              ;;
+            *)
+              echo "::error::Could not ask the repository whether v$VERSION exists (git ls-remote: $status)."
+              exit 1
+              ;;
+          esac
+
+      - name: Tag the head of main
+        id: tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a -m "v$VERSION" "v$VERSION"
+          git push origin "refs/tags/v$VERSION"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Say what comes next
+        env:
+          COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          repository="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          release="$repository/actions/workflows/release_tag_version.yml"
+          echo "::notice title=Tagged v$VERSION::Nothing is published yet. To release: $release - Run workflow - version $VERSION"
+          {
+            echo "### Tagged v$VERSION"
+            echo
+            echo "\`v$VERSION\` is on [\`${COMMIT:0:7}\`]($repository/commit/$COMMIT), the head of main. Nothing is published yet."
+            echo
+            echo "To release it:"
+            echo
+            echo "1. Open [release_tag_version]($release) and press **Run workflow**."
+            echo "2. Enter \`$VERSION\` as the version."
+            echo
+            echo "Or from a terminal:"
+            echo
+            echo '```'
+            echo "gh workflow run release_tag_version.yml --repo $GITHUB_REPOSITORY -f version=$VERSION"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

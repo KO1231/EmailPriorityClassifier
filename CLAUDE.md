@@ -398,28 +398,71 @@ the file is gone when the task stops.
 - The root filesystem is read-only, `/tmp` is tmpfs, and the process runs as UID 10001
   so a bind-mounted `log/` has predictable ownership.
 
-`.github/workflows/docker.yml` checks these rather than assuming them: non-root, a
-writable `/tmp`, no shell, package manager or build toolchain in the runtime layer, and
-— because `.dockerignore` is the last thing between a secret and a pushed layer — that
-no personal file was copied in. The image has no shell to ask, so its files are listed
+`.github/actions/check_image` checks these rather than assuming them: non-root, a
+writable `/tmp`, no shell, package manager or build toolchain in the runtime layer, no
+personal file under `/app`, and no prompt but the two generic templates. The last two
+catch the Dockerfile being loosened to a `COPY .`; they do not test `.dockerignore`,
+since a checkout holds none of the files it is there to keep out. The image has no shell to ask, so its files are listed
 from outside with `docker export`. Those checks pass when a pattern is absent, so a file
 known to be there is looked for first: an empty listing would pass them all, which is
-what running `sh` in an image without one amounted to.
+what running `sh` in an image without one amounted to. It is a composite action, so
+`ci.yml` runs it on every pull request, as the `container` job, and the release runs
+the same steps on the tree it publishes. The rulesets on `develop` and `main` name the
+required checks, so a job renamed here has to be renamed there in the same breath, or
+no pull request can be merged.
 
-**The image is published to GHCR from `main`, and only from there.** The `publish` job
-in `docker.yml` needs `build`, so nothing is published when those checks fail. They run
-on a build of their own, for one architecture: what is pushed is built again for amd64
-and arm64, and the arm64 image is never run. The tests in `ci.yml` gate the pull request
-into `main`, not the push. The publish build uses no layer cache: everything in the
-image is pinned, so there is nothing for one to keep fresh. A run on `main` is never
-cancelled by a newer one. It pushes `latest` and `sha-<short>` using the workflow's own
-token — `packages: write` is granted to that job alone. The one long-lived credential
-in the workflow is the Docker token that pulls the base images (`DHI_USERNAME`,
+**A release is two workflows, each started by hand, and only the second publishes.**
+The shape is Gitea's. `release_create_tag.yml` puts `v2.1.0` on the head of `main`.
+`release_tag_version.yml` checks that tag out, builds, checks, pushes the image to GHCR
+and publishes a GitHub release. Both take the version without the `v`. A push to `main`
+publishes nothing. Gitea starts the second from the tag push, with a personal token,
+because a tag pushed with the workflow's own token starts no workflow. Here it is
+started by hand, so no such token exists.
+
+**Everything that could make a tag wrong is refused before the tag exists.** The
+repository is meant to have immutable releases switched on (a repository setting, not
+something a workflow can do). Publishing a release then locks its tag: it cannot be
+moved or deleted, and its name cannot be used again even after the release is deleted.
+So the first workflow refuses a version that is not three plain numbers, one that
+`pyproject.toml` on `main` does not declare, and a tag that already exists. The second
+refuses a tag that is not on `main` and one already released. It publishes the release
+last, after the image is pushed, so a run that fails before that can be started again
+with the same version; a draft left by one that failed while publishing is deleted and
+remade. Two things cannot be retried. A tag, once pushed, stays: a ruleset on `v*`
+forbids moving or deleting it, so if the tagged tree itself is what fails (the
+Dockerfile, or the image checks, which are read from the tag), that version number is
+spent and the fix is released as the next one. And a published release is never deleted
+to be made again: its name cannot be reused, GitHub refuses it only when the new release
+is published, and by then the image has been pushed over the old `2.1.0`. Gitea guards
+against neither; releases are run by a maintainer, here as there.
+
+**The release is what fixes the image, because the registry does not.** GHCR lets any
+tag be pushed over. The image's digest is written to `image-digest.txt` and attached to
+the release while it is still a draft: an asset of a published immutable release cannot
+be changed, and notes can. The notes are created empty and written by hand. The
+image gets `2.1.0`, and `2.1`, `2` and `latest` only when this version is the highest
+they could mean, so a fix to an older line does not take them back. Highest among the
+published releases, not among Git tags: a tag whose release was never finished would
+otherwise hold `latest` for a version nobody can pull. Gitea moves the major tag on
+every release. Git gets `v2.1.0` only; no tag in Git ever moves.
+
+**The release workflow is `main`'s, and what it builds is the tag's.** The version is
+typed, not picked from the "Run workflow" menu: a tag picked there runs the workflow
+file as it was at that tag, so a fix to the workflow would never reach an older tag.
+The image checks are the exception. A local action is read from the checkout, so they
+run as they were at the tag. The image's `revision` label is set by hand for the same
+reason: the action that writes labels would record the commit the workflow was started
+on. The checks run on a build of their own, for one architecture: what is pushed is
+built again for amd64 and arm64, and the arm64 image is never run. No layer cache:
+what the image is made of is pinned, the base images by digest and the packages by
+`uv.lock`, so there is nothing for one to keep fresh. What builds it is not all pinned:
+BuildKit, the Dockerfile frontend (`# syntax=`) and the build backend come as they are.
+`packages: write` and `contents: write` are granted to the publishing job alone. The one
+long-lived credential is the Docker token that pulls the base images (`DHI_USERNAME`,
 `DHI_TOKEN`): read-only, public repositories. A pull request from a fork is not given
-it, and its build fails. Only a digest is immutable: a
-re-run rebuilds the `sha-` tag. `compose.yaml` takes the image from `EPC_IMAGE` and
-falls back to the locally built `epc:local`. Nothing in AWS pulls from GHCR: Lambda can
-only run an image from ECR, so that path still pushes its own.
+it, and its `container` job fails. `compose.yaml` takes the image from `EPC_IMAGE` and falls back
+to the locally built `epc:local`. Nothing in AWS pulls from GHCR: Lambda can only run an
+image from ECR, so that path still pushes its own.
 
 ## Conventions
 
@@ -433,7 +476,9 @@ or contributor will read. Code comments are Japanese where the surrounding code 
 
 **Branches.** `main` is released state, `develop` integrates, features branch from
 `develop`. Two GitHub Actions workflows auto-close PRs that violate this. Never commit
-to `main` (a pre-commit hook enforces it).
+to `main` (a pre-commit hook enforces it). A release is a tag on `main`, made and
+published by `release_create_tag.yml` and `release_tag_version.yml`; the version bump has
+to be in `main` first.
 
 **The remote is public.** `.gitignore` denies by default where it matters: `prompts/*`
 is excluded and the two generic templates are allow-listed by name, so a new file there

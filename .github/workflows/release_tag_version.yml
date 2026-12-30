@@ -1,0 +1,260 @@
+name: release_tag_version
+run-name: Release v${{ inputs.version }}
+
+# The second of two steps, both started by hand. release_create_tag.yml put a
+# tag on main; this builds from that tag, publishes the image, and publishes
+# the release that makes the tag permanent.
+#
+# The workflow is always this file as it is on the branch it is started from.
+# What it builds is the tag: a tag picked in the "Run workflow" menu instead
+# would run the workflow as it was at that tag, and a fix made here since would
+# not apply.
+#
+# The release is published last. With immutable releases switched on for the
+# repository, that is the moment the tag is locked and its name spent for good,
+# so nothing that can still fail comes after it. A run that fails before then
+# can simply be started again.
+#
+# A published release is never deleted to be made again. Its name cannot be
+# reused, and GitHub says so only when the new release is published, which is
+# after the image has been pushed over the old one. To change what was
+# released, bump the version.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, without the v, for example 2.1.0. Its tag has to exist.
+        required: true
+
+permissions: {}
+
+concurrency:
+  # One release at a time: two at once would race for `latest`.
+  group: release_tag_version
+  cancel-in-progress: false
+
+env:
+  # Read from the environment, never pasted into a script: the input is text
+  # someone typed.
+  VERSION: ${{ inputs.version }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  # Everything that can refuse a release, with nothing but read access.
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: The version is a version
+        run: |
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::'$VERSION' is not a version. Write three numbers without the v, for example 2.1.0."
+            exit 1
+          fi
+
+      # Actions pinned by commit SHA; a mutable tag is itself a supply-chain hole.
+      # All of history, for the question of whether the tag is on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/v${{ inputs.version }}
+          fetch-depth: 0
+
+      - name: The tag is a commit of main, and declares that version
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::v$VERSION is not on main. Only what main holds is released."
+            exit 1
+          fi
+          declared=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [[ "$declared" != "$VERSION" ]]; then
+            echo "::error::pyproject.toml at v$VERSION says $declared."
+            exit 1
+          fi
+
+      - name: It has not been released already
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases=$(gh release list --limit 1000 --json tagName,isDraft --jq '.[] | "\(.tagName) \(.isDraft)"')
+          if grep -qxF "v$VERSION false" <<< "$releases"; then
+            echo "::error::v$VERSION is already released. A release is never replaced: bump the version."
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      # The base images are Docker Hardened Images, and pulling one takes a
+      # login, free as they are. The token reads public repositories and
+      # nothing else: it fetches what any Docker account can.
+      - name: Log in to dhi.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DHI_USERNAME }}
+          password: ${{ secrets.DHI_TOKEN }}
+
+      - name: Build
+        run: docker build --load -t epc:release .
+
+      # The checks as they are at the tag, on the tree the tag names.
+      - uses: ./.github/actions/check_image
+        with:
+          image: epc:release
+
+  # The image, published for anyone to pull: running this tool should not
+  # require a checkout, a toolchain, or a build.
+  #
+  # Rebuilt here rather than reused, because the image `check` looked at exists
+  # for a single architecture, inside a runner that is gone.
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      # The one job that may write. Everything above reads.
+      contents: write # to create the release
+      packages: write # to push the image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/v${{ inputs.version }}
+          fetch-depth: 0
+
+      # Asked again, with a token that can see drafts. A draft is what a run
+      # that failed while publishing leaves behind; it locks nothing, and
+      # deleting it leaves the tag alone.
+      - name: It has still not been released, and no draft is in the way
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases=$(gh release list --limit 1000 --json tagName,isDraft --jq '.[] | "\(.tagName) \(.isDraft)"')
+          if grep -qxF "v$VERSION false" <<< "$releases"; then
+            echo "::error::v$VERSION is already released. A release is never replaced: bump the version."
+            exit 1
+          fi
+          if grep -qxF "v$VERSION true" <<< "$releases"; then
+            gh release delete "v$VERSION" --yes
+          fi
+
+      # 2.1.0 is this release and never moves. 2.1, 2 and latest are whichever
+      # release is the highest of its line, so a fix to an older line must not
+      # take them back: each moves only when this version is the highest one
+      # it could mean.
+      #
+      # Highest among what has been released, plus this one. Git tags would be
+      # the wrong list: a tag whose release was never finished is no release,
+      # and counted, it would hold `latest` for a version nobody can pull.
+      - name: Work out which tags this release moves
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IFS=. read -r major minor _ <<< "$VERSION"
+          released=$(gh release list --limit 1000 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName')
+          stable=$({ echo "v$VERSION"; grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' <<< "$released" || true; } | sort -u -rV)
+          highest() { grep -E "^v$1" <<< "$stable" | head -1; }
+          is_highest() { [[ "$(highest "$1")" == "v$VERSION" ]] && echo true || echo false; }
+          {
+            echo "minor=$major.$minor"
+            echo "major=$major"
+            echo "moves_minor=$(is_highest "$major\.$minor\.")"
+            echo "moves_major=$(is_highest "$major\.")"
+            echo "moves_latest=$(is_highest "")"
+            echo "revision=$(git rev-parse HEAD)"
+            # Lowercase: a registry path cannot hold capitals.
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+          } >> "$GITHUB_OUTPUT"
+
+      # x86 for a VPS, ARM for Fargate, Lambda and Apple silicon. ARM is built
+      # under emulation, which is slow and does not matter: nothing is compiled,
+      # every dependency arrives as a wheel.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+          # The action is pinned above, but what it runs is this image, and its
+          # default is the `latest` tag. Privileged, in the one job that can
+          # write a package: pinned like everything else here.
+          # tonistiigi/binfmt:latest as of 2026-12-28.
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Log in to dhi.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DHI_USERNAME }}
+          password: ${{ secrets.DHI_TOKEN }}
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          # The workflow's own token, scoped by `permissions` above. Nothing
+          # long-lived can write a package.
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Name the image
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.version.outputs.image }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ inputs.version }}
+            type=raw,value=${{ steps.version.outputs.minor }},enable=${{ steps.version.outputs.moves_minor }}
+            type=raw,value=${{ steps.version.outputs.major }},enable=${{ steps.version.outputs.moves_major }}
+            type=raw,value=latest,enable=${{ steps.version.outputs.moves_latest }}
+          # The action would record the commit the workflow was started on,
+          # which is the head of main, not what was built.
+          labels: |
+            org.opencontainers.image.revision=${{ steps.version.outputs.revision }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # No layer cache. What the image is made of is pinned — the base
+          # images by digest, the packages by uv.lock — so a cache could not
+          # make it stale, and it would be one more thing to trust. A fix in
+          # the base image arrives when its digest is moved. (What builds the
+          # image is not all pinned: BuildKit, the Dockerfile frontend and
+          # the build backend are taken as they come.)
+
+      # A registry tag can be pushed over; nothing in GHCR forbids it. What
+      # cannot change is a published release's assets, so the digest of the
+      # image goes into one: that file is what says, for good, which image
+      # v2.1.0 was. The notes are left empty, to be written by hand; they stay
+      # editable after publishing.
+      #
+      # Given an asset, `gh release create` makes a draft, uploads to it, and
+      # publishes only then: an asset cannot be added once the release is
+      # published. Publishing is the last thing this workflow does.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.version.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          LATEST: ${{ steps.version.outputs.moves_latest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest came back from the push"; exit 1; }
+          echo "$IMAGE@$DIGEST" > image-digest.txt
+          gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes "" --latest="$LATEST" image-digest.txt
+          {
+            echo "### Released v$VERSION"
+            echo
+            echo "[The release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION) has empty notes, to be written by hand."
+            echo
+            echo '```'
+            echo "$TAGS"
+            echo "$IMAGE@$DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
